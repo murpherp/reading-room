@@ -283,7 +283,7 @@ function openBook(id, logging = false, onDone) {
     const box = $('#alts', dlg); box.hidden = false; e.target.disabled = true;
     box.innerHTML = '<span class="note">Looking for other editions…</span>';
     const urls = await altCovers(d);
-    const opts = [{ url: '', html: designedCover(d.title, d.author, .55) }, ...urls.map(u => ({ url: u.replace('-L.jpg', '-M.jpg'), full: u }))];
+    const opts = [{ url: '', html: designedCover(d.title, d.author, .55) }, ...urls.map(u => ({ url: u.replace('-L.jpg', '-M.jpg').replace('/600x900bb.jpg', '/200x300bb.jpg'), full: u }))];
     box.innerHTML = opts.map((o, i) => `<button type="button" data-i="${i}" aria-label="${o.url ? 'Edition cover' : 'Designed cover'}" aria-pressed="${(o.full || '') === d.cover}">${o.url ? `<img src="${esc(o.url)}" alt="" loading="lazy" onerror="this.parentNode.remove()" onload="if(this.naturalWidth<40)this.parentNode.remove()">` : o.html}</button>`).join('');
     if (!urls.length) box.insertAdjacentHTML('beforeend', '<span class="note">No other covers found.</span>');
     box.onclick = ev => {

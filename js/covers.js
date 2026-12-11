@@ -99,6 +99,26 @@ window.rrFit = img => {
 };
 
 // Fills in cover, work key, pages, subjects for a book. Returns a patch.
+// ---------- Apple Books covers ----------
+// Apple's free store search returns the publisher's own cover art, usually the
+// current, cleanest edition, at high resolution. US store, matching title and author only.
+const simple = t => String(t || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+  .split(/[:(\[]/)[0].replace(/^(the|a|an)\s+/, '').replace(/[^a-z0-9]+/g, ' ').trim();
+const lastName = a => { const p = simple(String(a || '').split(/,|&| and /)[0]).split(' '); return p[p.length - 1] || ''; };
+export async function appleCovers(title, author) {
+  try {
+    const q = encodeURIComponent(`${title} ${author || ''}`.trim());
+    const r = await fetch(`https://itunes.apple.com/search?term=${q}&media=ebook&entity=ebook&country=us&limit=15`);
+    if (!r.ok) return [];
+    const j = await r.json();
+    const want = simple(title), sn = lastName(author);
+    const hits = (j.results || []).filter(x => x.artworkUrl100 && simple(x.trackName) === want && (!sn || simple(x.artistName).includes(sn)));
+    // Plain author credit first (others are often translations or abridged editions).
+    hits.sort((a, b) => (simple(a.artistName) === simple(author) ? 0 : 1) - (simple(b.artistName) === simple(author) ? 0 : 1));
+    return [...new Set(hits.map(x => x.artworkUrl100.replace(/\/\d+x\d+bb\.(jpg|png)$/, '/600x900bb.jpg')))];
+  } catch { return []; }
+}
+
 export async function enrich(book) {
   const patch = { coverChecked: true };
   let hit = null;
@@ -111,7 +131,7 @@ export async function enrich(book) {
     if (!book.isbn && hit.isbn) patch.isbn = hit.isbn;
   }
   if (!book.cover) {
-    const tries = [];
+    const tries = (await appleCovers(book.title, book.author)).slice(0, 2);
     if (hit?.coverId) tries.push(olCover(hit.coverId));
     if (book.isbn) tries.push(`https://covers.openlibrary.org/b/isbn/${book.isbn}-L.jpg?default=false`);
     // Take the first book-shaped cover; keep an odd-shaped one only as a last resort.
@@ -140,6 +160,7 @@ export async function enrich(book) {
 
 // Other editions' covers, for the "choose a different cover" strip.
 export async function altCovers(book) {
+  const apple = await appleCovers(book.title, book.author);
   const ids = new Set();
   try {
     let key = book.olKey;
@@ -150,7 +171,7 @@ export async function altCovers(book) {
       for (const e of j.entries || []) for (const c of e.covers || []) if (c > 0) ids.add(c);
     }
   } catch { /* ignore */ }
-  return [...ids].slice(0, 24).map(id => olCover(id));
+  return [...apple, ...[...ids].slice(0, 24).map(id => olCover(id))];
 }
 
 // ---------- designed cover ----------
