@@ -1,0 +1,9 @@
+{
+  "name": "The Reading Room",
+  "short_name": "Reading Room",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#151413",
+  "theme_color": "#151413",
+  "icons": [{ "src": "icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

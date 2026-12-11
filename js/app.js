@@ -1,0 +1,751 @@
+import * as store from './store.js';
+import { esc, coverHTML, designedCover, olCover, searchBooks, enrich, altCovers } from './covers.js';
+import { parseCSV } from './importer.js';
+import { autoRecs, claudePrompt, parseReply, resolve, bookKey } from './recs.js';
+import { SAMPLE } from './sample.js';
+
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+
+const SHELVES = [
+  { id: 'reading', name: 'Reading now', empty: 'Drag a book here when you start it' },
+  { id: 'want', name: 'Want to read', empty: 'Search for a book, or drag one back here' },
+  { id: 'finished', name: 'Finished', empty: 'Drag a book here when you finish it' },
+  { id: 'dnf', name: 'Did not finish', empty: 'Books you set aside land here' },
+];
+const SHELF_NAME = Object.fromEntries(SHELVES.map(s => [s.id, s.name]));
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const HEART = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.5s-7.5-4.6-9.3-9.2C1.4 8 3.4 4.5 7 4.5c2.1 0 3.6 1.2 5 3 1.4-1.8 2.9-3 5-3 3.6 0 5.6 3.5 4.3 6.8-1.8 4.6-9.3 9.2-9.3 9.2z"/></svg>';
+
+const ui = { view: 'shelves', q: '', finSort: 'recent', expanded: new Set(), dragging: false, pending: false, sortables: [], year: new Date().getFullYear() };
+
+// ---------- helpers ----------
+const fmtDate = s => { const m = String(s || '').match(/^(\d{4})-(\d\d)-(\d\d)/); return m ? `${+m[3]} ${MONTHS[+m[2] - 1]} ${m[1]}` : ''; };
+const fmtMonth = s => { const m = String(s || '').match(/^(\d{4})-(\d\d)/); return m ? `${MONTHS[+m[2] - 1]} ${m[1]}` : ''; };
+const half = v => (v % 1 ? `${Math.floor(v)}½` : String(v));
+const starsHTML = v => `<span class="stars" style="--v:${v}" aria-label="${v} out of 5 stars">★★★★★</span>`;
+const matches = (b, q) => !q || `${b.title} ${b.author} ${(b.tags || []).join(' ')}`.toLowerCase().includes(q);
+
+function toast(msg, undo) {
+  const t = $('#toast');
+  t.innerHTML = `<span>${esc(msg)}</span>${undo ? '<button type="button">Undo</button>' : ''}`;
+  t.hidden = false;
+  clearTimeout(toast.t);
+  if (undo) $('button', t).onclick = () => { undo(); t.hidden = true; };
+  toast.t = setTimeout(() => { t.hidden = true; }, undo ? 7000 : 3500);
+}
+window.addEventListener('rr-save-failed', () => toast('Could not save. Your browser storage may be full.'));
+
+function bookCard(b) {
+  let meta = '';
+  if (b.shelf === 'reading') {
+    // Page progress when the page count is known; otherwise the percentage Apple Books reports.
+    const pct = b.pages ? Math.min(100, Math.round((b.progress || 0) / b.pages * 100)) : Math.round((b.pct || 0) * 100);
+    const text = b.pages ? `${pct}% · p. ${b.progress || 0} of ${b.pages}` : b.pct ? `${pct}% read` : (b.started ? `Since ${fmtDate(b.started)}` : '');
+    meta = `<div class="prog" aria-hidden="true"><i style="width:${pct}%"></i></div><div class="meta">${text}</div>`;
+  } else if (b.shelf === 'finished') {
+    meta = `<div class="meta">${b.rating ? starsHTML(b.rating) : ''} ${b.finished ? `<span>${fmtMonth(b.finished)}</span>` : ''}</div>`;
+  } else if (b.shelf === 'dnf') {
+    meta = `<div class="meta">${b.pages && b.progress ? `Stopped at p. ${b.progress}` : (b.finished ? `Set aside ${fmtMonth(b.finished)}` : '')}</div>`;
+  }
+  return `<article class="book" data-id="${esc(b.id)}" tabindex="0" role="button" aria-label="${esc(b.title)} by ${esc(b.author)}">
+    <div class="cover">${coverHTML(b)}</div>
+    <h3 class="t">${esc(b.title)}</h3><p class="a">${esc(b.author)}</p>${meta}</article>`;
+}
+
+function sorted(shelf) {
+  const list = store.all().filter(b => b.shelf === shelf);
+  // Every sort ends in the same tie-breakers, so books never swap places between
+  // visits (the server returns books in no particular order).
+  const ties = (a, b) => String(a.title).localeCompare(String(b.title)) || String(a.id).localeCompare(String(b.id));
+  // Newest finish date first; books without a date go after, newest added first.
+  const recent = (a, b) => String(b.finished || '').localeCompare(String(a.finished || '')) || String(b.added || '').localeCompare(String(a.added || '')) || ties(a, b);
+  const surname = s => String(s || '').trim().split(/\s+/).pop();
+  if (shelf === 'finished') {
+    const by = {
+      recent,
+      rating: (a, b) => (b.rating || 0) - (a.rating || 0) || recent(a, b),
+      title: (a, b) => ties(a, b),
+      author: (a, b) => surname(a.author).localeCompare(surname(b.author)) || String(a.author).localeCompare(String(b.author)) || ties(a, b),
+    };
+    return list.sort(by[ui.finSort] || recent);
+  }
+  if (shelf === 'dnf') return list.sort(recent);
+  return list.sort((a, b) => (a.order || 0) - (b.order || 0) || ties(a, b));
+}
+
+// ---------- shelves view ----------
+// The columns fill the window below the masthead, so each one scrolls on its own
+// while the page itself only scrolls past the header.
+function fitBoard() {
+  const b = $('#board');
+  if (!b || b.offsetParent === null) return;
+  const top = b.getBoundingClientRect().top + window.scrollY;
+  const h = Math.max(380, window.innerHeight - Math.min(top, 260) - 20);
+  b.style.setProperty('--board-h', h + 'px');
+}
+window.addEventListener('resize', () => requestAnimationFrame(fitBoard));
+// Redraws a section but keeps the covers that haven't changed, so their
+// images don't blank out and reload every time something is saved.
+function paint(el, html) {
+  const old = new Map();
+  for (const c of $$('.cover[data-k]', el)) {
+    if (!old.has(c.dataset.k)) old.set(c.dataset.k, []);
+    old.get(c.dataset.k).push(c);
+  }
+  el.innerHTML = html;
+  for (const c of $$('.cover', el)) {
+    const k = c.innerHTML;
+    const keep = old.get(k)?.shift();
+    if (!keep) { c.dataset.k = k; continue; }
+    const fit = keep.classList.contains('fit');
+    keep.className = c.className;
+    keep.classList.toggle('fit', fit);
+    for (const a of ['data-id', 'title']) if (c.hasAttribute(a)) keep.setAttribute(a, c.getAttribute(a));
+    c.replaceWith(keep);
+  }
+}
+
+function renderShelves() {
+  const el = $('#view-shelves');
+  ui.sortables.forEach(s => s.destroy());
+  ui.sortables = [];
+  const total = store.all().length;
+  const hasSample = store.all().some(b => b.sample);
+  let html = '';
+  if (!total) {
+    html += `<div class="empty"><h2>Your shelves are empty</h2><p>Bring in your history from StoryGraph or Goodreads, or search for the first book you want to log.</p>
+      <div class="acts"><button class="btn primary" data-act="import">Import my books</button><button class="btn" data-act="add">Add a book</button><button class="btn quiet" data-act="sample">Try a sample shelf</button></div></div>`;
+  }
+  if (hasSample) html += `<p class="note" style="padding-top:18px">Some of these are sample books. <button class="link" data-act="clearSample">Remove sample books</button></p>`;
+  html += '<div class="board" id="board">';
+  for (const s of SHELVES) {
+    const list = sorted(s.id);
+    const shown = list.filter(b => matches(b, ui.q));
+    const count = ui.q ? `${shown.length} of ${list.length}` : `${list.length} ${list.length === 1 ? 'book' : 'books'}`;
+    html += `<section class="shelf ${s.id}" aria-labelledby="h-${s.id}">
+      <div class="shelf-head"><h2 id="h-${s.id}">${s.name}</h2><span class="count">${count}</span>
+        <div class="tools">
+          ${s.id === 'finished' && list.length > 1 ? `<label><span class="sr">Sort finished books</span><select id="finSort">${[['recent', 'Most recent'], ['rating', 'Highest rated'], ['title', 'Title'], ['author', 'Author']].map(([v, l]) => `<option value="${v}" ${ui.finSort === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>` : ''}
+        </div></div>
+       <div class="row ${list.length ? '' : 'is-empty'}" data-shelf="${s.id}" data-empty="${esc(s.empty)}">${list.map(b => bookCard(b).replace('<article', matches(b, ui.q) ? '<article' : '<article hidden')).join('')}</div>
+    </section>`;
+  }
+  html += '</div>';
+  // Keep each column (and the board, on phones) scrolled where it was, so saving a book doesn't jump back.
+  const scrolls = Object.fromEntries($$('.row[data-shelf]', el).map(r => [r.dataset.shelf, [r.scrollLeft, r.scrollTop]]));
+  const boardX = $('#board', el)?.scrollLeft || 0;
+  const y = window.scrollY;
+  paint(el, html);
+  for (const r of $$('.row[data-shelf]', el)) { const v = scrolls[r.dataset.shelf]; if (v) { r.scrollLeft = v[0]; r.scrollTop = v[1]; } }
+  if (boardX) $('#board', el).scrollLeft = boardX;
+  if (window.scrollY !== y) window.scrollTo(0, y);
+  fitBoard();
+  if (!window.Sortable) return;
+  for (const row of $$('.row', el)) {
+    ui.sortables.push(window.Sortable.create(row, {
+      group: 'shelves', animation: 160, delay: 220, delayOnTouchOnly: true, touchStartThreshold: 6, forceFallback: true, fallbackTolerance: 4, fallbackClass: 'drag-float', scroll: true, bubbleScroll: true,
+      sort: ['want', 'reading'].includes(row.dataset.shelf), draggable: '.book', ghostClass: 'sortable-ghost',
+      onStart: () => { ui.dragging = true; },
+      onEnd: evt => { ui.dragging = false; onDrop(evt); },
+    }));
+  }
+}
+
+function applyMove(b, to) {
+  const from = b.shelf;
+  if (from === to) return b;
+  // Dates fill in automatically (started today, finished today) unless this
+  // particular book is marked "Don't record dates".
+  const skip = !!b.noDates;
+  const t = skip ? '' : store.today();
+  if (to === 'reading') {
+    if (from === 'finished') { b.reads = [...(b.reads || []), { started: b.started, finished: b.finished, rating: b.rating, review: b.review }]; b.rating = 0; b.review = ''; b.finished = ''; b.started = t; b.progress = 0; }
+    else if (!b.started || from === 'want') b.started = b.started || t;
+    if (from === 'dnf') b.finished = '';
+  }
+  if (to === 'finished') { b.finished = b.finished && from === 'finished' ? b.finished : t; if (b.pages) b.progress = b.pages; }
+  if (to === 'dnf') b.finished = t;
+  if (to === 'want') { b.finished = from === 'finished' ? b.finished : ''; }
+  b.shelf = to;
+  return b;
+}
+
+function onDrop(evt) {
+  const id = evt.item.dataset.id, to = evt.to.dataset.shelf, from = evt.from.dataset.shelf;
+  const snap = store.snapshot();
+  const changed = [];
+  if (from !== to) {
+    const b = structuredClone(store.get(id));
+    const wasFinished = b.shelf === 'finished';
+    applyMove(b, to);
+    changed.push(b);
+    store.put(b);
+    const msg = to === 'reading' && wasFinished ? `Started a re-read of ${b.title}` : `Moved to ${SHELF_NAME[to]}`;
+    const undo = () => store.restore(snap);
+    if (to === 'finished' || to === 'dnf') setTimeout(() => openBook(id, true, () => toast(msg, undo)), 120);
+    else toast(msg, undo);
+  }
+  if (['want', 'reading'].includes(to)) {
+    const list = $$('.book', evt.to).map((el, i) => { const b = structuredClone(store.get(el.dataset.id)); b.order = i; return b; });
+    store.putMany(list);
+  }
+}
+
+// ---------- book dialog ----------
+function rateHTML(v) {
+  return `<div class="rate"><span class="rwrap">${starsHTML(v)}<span class="rate-hit">${Array.from({ length: 10 }, (_, i) => `<button type="button" data-v="${(i + 1) / 2}" aria-label="${(i + 1) / 2} stars"></button>`).join('')}</span></span><output>${v ? `${half(v)} stars` : 'Not rated'}</output></div>`;
+}
+
+function openBook(id, logging = false, onDone) {
+  const orig = store.get(id);
+  if (!orig) return;
+  const d = structuredClone(orig);
+  const dlg = $('#bookDlg');
+  const heading = logging && d.shelf === 'finished' ? 'Finished. How was it?' : logging && d.shelf === 'dnf' ? 'Set aside. A note for later?' : SHELF_NAME[d.shelf];
+  dlg.innerHTML = `<form method="dialog" id="bookForm" novalidate>
+    <div class="dlg-head"><h2>${esc(heading)}</h2><button class="x" value="cancel" aria-label="Close">×</button></div>
+    <div class="dlg-body"><div class="detail">
+      <div class="side"><div class="book"><div class="cover" id="dCover">${coverHTML(d, 1.25)}</div></div>
+        <div><button type="button" class="link" id="altBtn">Choose a different cover</button><div class="alts" id="alts" hidden></div></div></div>
+      <div class="main">
+        <h3>${esc(d.title)}</h3>
+        <div class="by"><span>${esc(d.author)}</span><button type="button" class="heart" id="heart" aria-pressed="${store.isHearted(d.author)}">${HEART}<span>${store.isHearted(d.author) ? 'Favourite author' : 'Love this author'}</span></button></div>
+        <div class="fields">
+          <label class="f"><span>Shelf</span><select id="fShelf">${SHELVES.map(s => `<option value="${s.id}" ${s.id === d.shelf ? 'selected' : ''}>${s.name}</option>`).join('')}</select></label>
+          <label class="f"><span>Format</span><select id="fFormat">${[['', 'Not set'], ['paper', 'Paper'], ['ebook', 'Ebook'], ['audio', 'Audiobook']].map(([v, l]) => `<option value="${v}" ${d.format === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+          <label class="f wide check" data-on="reading finished dnf"><input type="checkbox" id="fNoDates" ${d.noDates ? 'checked' : ''}><span>Don't record dates for this book</span></label>
+          <label class="f dates" data-on="reading finished dnf"><span>Started</span><input type="date" id="fStarted" value="${esc(d.started)}"></label>
+          <label class="f dates" data-on="finished dnf"><span id="finLabel">${d.shelf === 'dnf' ? 'Stopped on' : 'Finished'}</span><input type="date" id="fFinished" value="${esc(d.finished)}"></label>
+          <div class="f wide" data-on="reading dnf"><span>Where you are</span><div class="pg">Page <input type="number" inputmode="numeric" min="0" id="fProgress" value="${d.progress || ''}"> of <input type="number" inputmode="numeric" min="0" id="fPages" value="${d.pages || ''}"></div></div>
+          <div class="f wide" data-on="finished dnf"><span>Rating</span><div id="rateBox">${rateHTML(d.rating)}</div></div>
+          <label class="f wide" data-on="finished dnf"><span>Review</span><textarea id="fReview" maxlength="1200" placeholder="A few sentences: what stayed with you?">${esc(d.review)}</textarea></label>
+          <label class="f wide"><span>Tags</span><input id="fTags" value="${esc((d.tags || []).join(', '))}" placeholder="e.g. slow burn, Berlin, classics"><span class="hint">Separate with commas</span></label>
+        </div>
+        <h4 class="section-label">Quotes</h4>
+        <ul class="quotes" id="quotes"></ul>
+        <div class="qadd"><input id="qText" placeholder="A line worth keeping" aria-label="Quote"><input id="qPage" type="number" inputmode="numeric" placeholder="Page" aria-label="Page"><button type="button" class="btn small quiet" id="qAdd">Add quote</button></div>
+        ${d.reads?.length ? `<h4 class="section-label">Earlier reads</h4><ul class="history">${d.reads.map(r => `<li>${r.finished ? fmtDate(r.finished) : 'Undated'}${r.rating ? `, ${half(r.rating)} stars` : ''}${r.review ? `: ${esc(r.review.slice(0, 120))}` : ''}</li>`).join('')}</ul>` : ''}
+        <details style="margin-top:20px"><summary class="link" style="display:inline">Edit title, author and details</summary>
+          <div class="fields" style="margin-top:12px">
+            <label class="f"><span>Title</span><input id="fTitle" value="${esc(d.title)}"></label>
+            <label class="f"><span>Author</span><input id="fAuthor" value="${esc(d.author)}"></label>
+            <label class="f"><span>Published</span><input id="fYear" type="number" value="${d.year || ''}"></label>
+            <label class="f"><span>Added</span><input id="fAdded" type="date" value="${esc(d.added)}"></label>
+          </div></details>
+      </div></div></div>
+    <div class="dlg-foot"><div class="left"><button type="button" class="link danger" id="delBtn">Remove book</button>${d.shelf === 'finished' ? '<button type="button" class="link" id="rereadBtn">Read it again</button>' : ''}</div>
+      <button class="btn quiet" value="cancel">Cancel</button><button class="btn primary" value="save" id="saveBtn">Save</button></div>
+  </form>`;
+
+  const sync = () => {
+    $$('[data-on]', dlg).forEach(el => { el.hidden = !el.dataset.on.split(' ').includes(d.shelf); });
+    $('#finLabel', dlg).textContent = d.shelf === 'dnf' ? 'Stopped on' : 'Finished';
+    if (d.noDates) $$('.dates', dlg).forEach(el => { el.hidden = true; });
+  };
+  d.noDates = !!d.noDates;
+  let stash = null;
+  $('#fNoDates', dlg).onchange = e => {
+    d.noDates = e.target.checked;
+    if (d.noDates) { stash = { s: $('#fStarted', dlg).value, f: $('#fFinished', dlg).value }; $('#fStarted', dlg).value = ''; $('#fFinished', dlg).value = ''; }
+    else if (stash) { $('#fStarted', dlg).value = stash.s; $('#fFinished', dlg).value = stash.f; }
+    sync();
+  };
+  const drawQuotes = () => {
+    $('#quotes', dlg).innerHTML = (d.quotes || []).map((q, i) => `<li><span>“${esc(q.text)}”</span>${q.page ? `<small>p. ${esc(q.page)}</small>` : ''}<button type="button" class="link" data-rmq="${i}" aria-label="Remove quote">Remove</button></li>`).join('') || '<li style="border:0;padding:0;color:var(--mute)">None yet.</li>';
+  };
+  sync(); drawQuotes();
+
+  $('#fShelf', dlg).onchange = e => {
+    applyMove(d, e.target.value);
+    if (d.noDates) { d.started = ''; d.finished = ''; }
+    $('#fStarted', dlg).value = d.started; $('#fFinished', dlg).value = d.finished; $('#fProgress', dlg).value = d.progress || '';
+    $('#rateBox', dlg).innerHTML = rateHTML(d.rating); $('#fReview', dlg).value = d.review;
+    sync();
+  };
+  const rb = $('#rateBox', dlg);
+  rb.addEventListener('click', e => { const v = +e.target.dataset?.v; if (!v) return; d.rating = d.rating === v ? 0 : v; rb.innerHTML = rateHTML(d.rating); });
+  rb.addEventListener('mouseover', e => { const v = e.target.dataset?.v; if (v) $('.stars', rb).style.setProperty('--v', v); });
+  rb.addEventListener('mouseleave', () => { const s = $('.stars', rb); if (s) s.style.setProperty('--v', d.rating); });
+  $('#heart', dlg).onclick = e => {
+    store.toggleHeart(d.author);
+    const on = store.isHearted(d.author);
+    e.currentTarget.setAttribute('aria-pressed', on);
+    $('span', e.currentTarget).textContent = on ? 'Favourite author' : 'Love this author';
+  };
+  $('#qAdd', dlg).onclick = () => {
+    const text = $('#qText', dlg).value.trim(); if (!text) return;
+    d.quotes = [...(d.quotes || []), { text, page: $('#qPage', dlg).value.trim() }];
+    $('#qText', dlg).value = ''; $('#qPage', dlg).value = ''; drawQuotes();
+  };
+  $('#quotes', dlg).onclick = e => { const i = e.target.dataset.rmq; if (i !== undefined) { d.quotes.splice(+i, 1); drawQuotes(); } };
+  $('#altBtn', dlg).onclick = async e => {
+    const box = $('#alts', dlg); box.hidden = false; e.target.disabled = true;
+    box.innerHTML = '<span class="note">Looking for other editions…</span>';
+    const urls = await altCovers(d);
+    const opts = [{ url: '', html: designedCover(d.title, d.author, .55) }, ...urls.map(u => ({ url: u.replace('-L.jpg', '-M.jpg'), full: u }))];
+    box.innerHTML = opts.map((o, i) => `<button type="button" data-i="${i}" aria-label="${o.url ? 'Edition cover' : 'Designed cover'}" aria-pressed="${(o.full || '') === d.cover}">${o.url ? `<img src="${esc(o.url)}" alt="" loading="lazy" onerror="this.parentNode.remove()" onload="if(this.naturalWidth<40)this.parentNode.remove()">` : o.html}</button>`).join('');
+    if (!urls.length) box.insertAdjacentHTML('beforeend', '<span class="note">No other covers found.</span>');
+    box.onclick = ev => {
+      const btn = ev.target.closest('button[data-i]'); if (!btn) return;
+      const o = opts[+btn.dataset.i];
+      d.cover = o.full || ''; d.coverChecked = true; d.coverLocked = true;
+      $$('button', box).forEach(x => x.setAttribute('aria-pressed', x === btn));
+      $('#dCover', dlg).innerHTML = coverHTML(d, 1.25);
+    };
+  };
+  $('#delBtn', dlg).onclick = () => {
+    const snap = store.snapshot(); dlg.close(); store.remove(id);
+    toast(`Removed ${orig.title}`, () => store.restore(snap));
+  };
+  $('#rereadBtn', dlg)?.addEventListener('click', () => {
+    const snap = store.snapshot(); applyMove(d, 'reading'); collect(); store.put(d); dlg.close();
+    toast(`Started a re-read of ${d.title}`, () => store.restore(snap));
+  });
+  function collect() {
+    d.format = $('#fFormat', dlg).value;
+    if (d.noDates) { d.started = ''; d.finished = ''; }
+    else {
+      d.started = $('#fStarted', dlg).value;
+      if (d.shelf === 'finished' || d.shelf === 'dnf') d.finished = $('#fFinished', dlg).value;
+    }
+    d.progress = Math.max(0, parseInt($('#fProgress', dlg).value, 10) || 0);
+    d.pages = Math.max(0, parseInt($('#fPages', dlg).value, 10) || 0);
+    d.review = $('#fReview', dlg).value.trim();
+    d.tags = $('#fTags', dlg).value.split(',').map(t => t.trim()).filter(Boolean);
+    const nt = $('#fTitle', dlg).value.trim(), na = $('#fAuthor', dlg).value.trim();
+    if (nt && na && (nt !== d.title || na !== d.author)) { d.title = nt; d.author = na; if (!d.coverLocked) { d.cover = ''; d.coverChecked = false; d.olKey = ''; d.subjects = []; } }
+    d.year = parseInt($('#fYear', dlg).value, 10) || 0;
+    d.added = $('#fAdded', dlg).value || d.added;
+  }
+  // Close directly on Save rather than relying on the browser's form submission,
+  // which some browsers block silently when a hidden field fails their checks.
+  $('#saveBtn', dlg).addEventListener('click', e => { e.preventDefault(); dlg.close('save'); });
+  dlg.onclose = () => {
+    if (dlg.returnValue === 'save') {
+      try {
+        collect(); store.put(d); queueEnrich(); if (!onDone) toast('Saved');
+      } catch (err) {
+        console.error('Save failed', err);
+        toast(`Couldn't save: ${err.message || err}`);
+      }
+    }
+    onDone?.();
+  };
+  dlg.returnValue = '';
+  dlg.showModal();
+  if (logging) setTimeout(() => $('.rate-hit button', dlg)?.focus(), 50);
+}
+
+// ---------- add a book ----------
+function openAdd() {
+  const dlg = $('#addDlg');
+  dlg.innerHTML = `<div class="dlg-head"><h2>Add a book</h2><button class="x" type="button" aria-label="Close">×</button></div>
+    <div class="dlg-body">
+      <form class="bigsearch" id="addForm"><label class="sr" for="addQ">Title, author or ISBN</label><input id="addQ" type="search" placeholder="Title, author or ISBN" autocomplete="off"><button class="btn primary">Search</button></form>
+      <p class="status" id="addStatus">Covers come from Open Library. If a book has none, it gets a designed cover.</p>
+      <ul class="results" id="addResults"></ul>
+      <details style="margin-top:18px"><summary class="link" style="display:inline">Can't find it? Add it by hand</summary>
+        <form id="manual" class="fields" style="margin-top:12px"><label class="f"><span>Title</span><input id="mTitle" required></label><label class="f"><span>Author</span><input id="mAuthor" required></label>
+        <div class="f wide"><button class="btn">Add to Want to read</button></div></form></details>
+    </div>`;
+  $('.x', dlg).onclick = () => dlg.close();
+  let ctrl, results = [];
+  const have = () => new Set(store.all().map(b => bookKey(b.title, b.author)));
+  const run = async () => {
+    const q = $('#addQ', dlg).value.trim(); if (q.length < 2) return;
+    ctrl?.abort(); ctrl = new AbortController();
+    $('#addStatus', dlg).textContent = 'Searching…';
+    try {
+      results = await searchBooks(q, 15, ctrl.signal);
+      const h = have();
+      $('#addStatus', dlg).textContent = results.length ? '' : 'Nothing found. Try fewer words, or add it by hand below.';
+      $('#addResults', dlg).innerHTML = results.map((r, i) => `<li>
+        <div class="cover">${r.coverId ? `${designedCover(r.title, r.author, .4)}<img src="${olCover(r.coverId, 'M')}" alt="" loading="lazy" onerror="this.remove()" onload="rrFit(this)">` : designedCover(r.title, r.author, .4)}</div>
+        <div><b>${esc(r.title)}</b><i>${esc(r.author)}</i>${r.year ? ` <span class="yr">${r.year}</span>` : ''}</div>
+        <div class="acts">${h.has(bookKey(r.title, r.author)) ? '<span class="note">On your shelves</span>' : `<button class="btn small primary" data-i="${i}" data-to="want">Want to read</button><button class="btn small quiet" data-i="${i}" data-to="reading">Reading</button><button class="btn small quiet" data-i="${i}" data-to="finished">Finished</button>`}</div></li>`).join('');
+    } catch (e) { if (e.name !== 'AbortError') $('#addStatus', dlg).textContent = 'Could not reach Open Library. Check your connection and try again.'; }
+  };
+  let t;
+  $('#addQ', dlg).oninput = () => { clearTimeout(t); t = setTimeout(run, 400); };
+  $('#addForm', dlg).onsubmit = e => { e.preventDefault(); clearTimeout(t); run(); };
+  $('#addResults', dlg).onclick = e => {
+    const btn = e.target.closest('button[data-i]'); if (!btn) return;
+    const r = results[+btn.dataset.i], to = btn.dataset.to;
+    const b = addFromResult(r, to);
+    btn.closest('.acts').innerHTML = `<span class="note">Added to ${SHELF_NAME[to]}</span>`;
+    if (to === 'finished') { dlg.close(); setTimeout(() => openBook(b.id, true), 80); }
+  };
+  $('#manual', dlg).onsubmit = e => {
+    e.preventDefault();
+    addFromResult({ title: $('#mTitle', dlg).value.trim(), author: $('#mAuthor', dlg).value.trim() }, 'want');
+    dlg.close();
+  };
+  dlg.showModal();
+  $('#addQ', dlg).focus();
+}
+
+function addFromResult(r, to = 'want') {
+  const b = store.newBook({ title: r.title, author: r.author, olKey: r.olKey || '', isbn: r.isbn || '', pages: r.pages || 0, year: r.year || 0, subjects: r.subjects || [], cover: r.coverId ? olCover(r.coverId) : '', coverChecked: !!r.coverId, order: -Date.now() });
+  applyMove(b, to);
+  store.put(b);
+  toast(`Added ${b.title} to ${SHELF_NAME[to]}`);
+  queueEnrich();
+  return b;
+}
+
+// ---------- background cover / details lookup ----------
+let enriching = false;
+const progressFns = new Set();
+async function queueEnrich() {
+  if (enriching) return;
+  enriching = true;
+  const todo = () => store.all().filter(b => !b.coverChecked);
+  const total = todo().length;
+  let done = 0;
+  const worker = async () => {
+    for (let b = todo()[0]; b; b = todo()[0]) {
+      b.coverChecked = true; // claim it
+      const patch = await enrich(b).catch(() => ({ coverChecked: true }));
+      const cur = store.get(b.id);
+      if (cur) {
+        const next = { ...cur, ...patch, coverChecked: true };
+        // Apple Books gives a percentage; turn it into a page once the page count is known.
+        if (next.pct && next.pages && !cur.pages) next.progress = Math.round(next.pct * next.pages);
+        store.put(next);
+      }
+      done++; progressFns.forEach(fn => fn(done, total));
+    }
+  };
+  await Promise.all([worker(), worker(), worker()]);
+  enriching = false;
+  progressFns.forEach(fn => fn(total, total, true));
+}
+
+// ---------- import / export ----------
+function openImport() {
+  const dlg = $('#importDlg');
+  dlg.innerHTML = `<div class="dlg-head"><h2>Import your books</h2><button class="x" type="button" aria-label="Close">×</button></div>
+    <div class="dlg-body">
+      <div class="import-grid">
+        <div><h3>From StoryGraph</h3><ol><li>On thestorygraph.com, open your profile icon, then Manage Account.</li><li>Scroll to Manage Your Data and choose Export StoryGraph Library.</li><li>Generate the export, wait a minute, then download the CSV file.</li></ol></div>
+        <div><h3>From Goodreads</h3><ol><li>On goodreads.com go to My Books.</li><li>Under Tools in the left column, choose Import and export.</li><li>Choose Export Library, then download the CSV file.</li></ol></div>
+      </div>
+      <div class="drop" id="drop"><p style="margin:0 0 12px">Drop the CSV file here, or</p><button class="btn primary" type="button" id="pick">Choose the file</button></div>
+      <div id="impOut"></div>
+    </div>`;
+  $('.x', dlg).onclick = () => dlg.close();
+  const drop = $('#drop', dlg);
+  $('#pick', dlg).onclick = () => pickFile('csv');
+  drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+  drop.ondragleave = () => drop.classList.remove('over');
+  drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); const f = e.dataTransfer.files[0]; if (f) handleFile(f, 'csv'); };
+  dlg.showModal();
+}
+
+let fileMode = 'csv';
+function pickFile(mode) { fileMode = mode; const fi = $('#fileIn'); fi.value = ''; fi.accept = mode === 'json' ? '.json,application/json' : '.csv,text/csv'; fi.click(); }
+$('#fileIn').onchange = e => { const f = e.target.files[0]; if (f) handleFile(f, fileMode); };
+
+async function handleFile(file, mode) {
+  const text = await file.text();
+  if (mode === 'json') {
+    try {
+      const data = JSON.parse(text);
+      if (!data.books) throw new Error('not a backup');
+      const snap = store.snapshot(); store.replaceAll(data);
+      toast(`Restored ${Object.keys(data.books).length} books`, () => store.restore(snap));
+    } catch { toast('That file is not a Reading Room backup.'); }
+    return;
+  }
+  const out = $('#impOut');
+  const { kind, books } = parseCSV(text);
+  if (kind === 'unknown' || !books.length) { out.innerHTML = '<p class="status">That file does not look like a StoryGraph or Goodreads export.</p>'; return; }
+  const have = new Set(store.all().map(b => bookKey(b.title, b.author)));
+  const fresh = books.filter(b => !have.has(bookKey(b.title, b.author)));
+  const n = s => fresh.filter(b => b.shelf === s).length;
+  out.innerHTML = `<p style="margin-top:18px">Found <b>${books.length}</b> books in your ${kind} export: ${n('finished')} finished, ${n('reading')} reading, ${n('want')} want to read, ${n('dnf')} did not finish.${books.length - fresh.length ? ` ${books.length - fresh.length} already on your shelves will be skipped.` : ''}</p>
+    <button class="btn primary" id="doImport" ${fresh.length ? '' : 'disabled'}>Import ${fresh.length} books</button><div id="impProg"></div>`;
+  $('#doImport').onclick = e => {
+    e.target.disabled = true;
+    fresh.forEach((b, i) => { b.order = i; });
+    store.putMany(fresh);
+    toast(`Imported ${fresh.length} books`);
+    $('#impProg').innerHTML = '<p class="status" id="impMsg">Finding covers…</p><div class="pbar"><i id="impBar"></i></div><p class="note">You can close this window. Covers keep loading in the background.</p>';
+    const fn = (d, t, end) => { const m = $('#impMsg'), bar = $('#impBar'); if (!m) return; m.textContent = end ? 'All covers checked.' : `Finding covers: ${d} of ${t}`; bar.style.width = `${t ? d / t * 100 : 100}%`; };
+    progressFns.add(fn);
+    queueEnrich();
+  };
+}
+
+function exportBackup() {
+  const blob = new Blob([store.snapshot()], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `reading-room-backup-${store.today()}.json`;
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+function confirmBox(title, body, okLabel, onOk) {
+  const dlg = $('#confirmDlg');
+  dlg.innerHTML = `<form method="dialog"><div class="dlg-head"><h2>${esc(title)}</h2></div><div class="dlg-body"><p style="margin:0">${esc(body)}</p></div>
+    <div class="dlg-foot"><button class="btn quiet" value="no">Cancel</button><button class="btn ox" value="yes">${esc(okLabel)}</button></div></form>`;
+  dlg.onclose = () => { if (dlg.returnValue === 'yes') onOk(); };
+  dlg.returnValue = ''; dlg.showModal();
+}
+
+// ---------- discover ----------
+const recState = (() => { try { return JSON.parse(localStorage.getItem('readingroom.recs')) || {}; } catch { return {}; } })();
+const saveRecs = () => { try { localStorage.setItem('readingroom.recs', JSON.stringify({ claude: recState.claude, auto: recState.auto, mood: recState.mood })); } catch { /* ignore */ } };
+
+function recCard(r, src, i) {
+  const fake = { title: r.title, author: r.author, cover: r.coverId ? olCover(r.coverId) : '' };
+  const added = r.added || r.owned;
+  return `<div class="rec ${added ? 'added' : ''}"><div class="book" style="cursor:default"><div class="cover">${coverHTML(fake)}</div><h3 class="t">${esc(r.title)}</h3><p class="a">${esc(r.author)}</p></div>
+    ${r.why ? `<p class="why">${esc(r.why)}</p>` : ''}
+    <div class="acts">${added ? `<span class="note">${r.owned && !r.added ? 'Already on your shelves' : 'Added'}</span>` : `<button class="btn small primary" data-add="${src}:${i}">Want to read</button><button class="link" data-skip="${src}:${i}">Not for me</button>`}</div></div>`;
+}
+
+function renderDiscover() {
+  const el = $('#view-discover');
+  const n = store.all().length;
+  el.innerHTML = `<div class="disc-head">
+      <div><h2>Ask Claude</h2><p>Claude reads your ratings, reviews and favourite authors, then suggests books with a reason for each. It's free: you use your own claude.ai account.</p>
+        <ol class="steps">
+          <li>Optional: what are you in the mood for?<input class="mood" id="mood" value="${esc(recState.mood || '')}" placeholder="e.g. something short, set in a city, a bit unsettling"></li>
+          <li>Copy your request, then paste it into a new chat on claude.ai.<div class="row-acts"><button class="btn primary" id="copyReq" ${n ? '' : 'disabled'}>Copy my request</button><a class="btn quiet" href="https://claude.ai/new" target="_blank" rel="noopener">Open claude.ai</a></div>
+            <details style="margin-top:8px"><summary class="link" style="display:inline">See the request</summary><textarea class="paste" id="reqText" readonly style="margin-top:8px"></textarea></details></li>
+          <li>Paste Claude's reply into the reply box.</li>
+        </ol></div>
+      <div><label for="reply" class="sr">Claude's reply</label><textarea class="paste" id="reply" placeholder="Paste Claude's reply here. Each line looks like: Title | Author | Why"></textarea>
+        <div class="row-acts" style="margin-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><button class="btn ox" id="findBtn">Find these books</button><span class="note" id="findMsg"></span></div></div>
+    </div>
+    ${recState.claude?.length ? `<h3 class="sub">From Claude<button class="link" id="clearClaude">Clear</button></h3><div class="recs" id="claudeRecs">${recState.claude.map((r, i) => recCard(r, 'claude', i)).join('')}</div>` : ''}
+    <h3 class="sub">From your shelves<button class="link" id="refreshAuto">${recState.auto ? 'Refresh' : 'Find suggestions'}</button></h3>
+    <p class="note">Rough, automatic matches from Open Library, based on authors you love and subjects of books you rated 4 stars or more. Claude gives far better picks.</p>
+    <div class="recs" id="autoRecs">${(recState.auto || []).map((r, i) => recCard(r, 'auto', i)).join('')}</div>`;
+
+  $('#mood').oninput = e => { recState.mood = e.target.value; saveRecs(); };
+  $('#copyReq').onclick = async e => {
+    const text = claudePrompt(recState.mood);
+    $('#reqText').value = text;
+    try { await navigator.clipboard.writeText(text); e.target.textContent = 'Copied. Now paste it into claude.ai'; }
+    catch { const ta = $('#reqText'); ta.closest('details').open = true; ta.select(); e.target.textContent = 'Select all and copy the request below'; }
+  };
+  $('#reqText').closest('details').ontoggle = () => { $('#reqText').value = claudePrompt(recState.mood); };
+  $('#findBtn').onclick = async () => {
+    const list = parseReply($('#reply').value);
+    if (!list.length) { $('#findMsg').textContent = 'No books found. Each line should look like: Title | Author | Why'; return; }
+    $('#findMsg').textContent = `Looking up ${list.length} books…`;
+    recState.claude = await resolve(list); saveRecs(); renderDiscover();
+  };
+  $('#clearClaude')?.addEventListener('click', () => { recState.claude = []; saveRecs(); renderDiscover(); });
+  $('#refreshAuto').onclick = async e => {
+    if (!n) { $('#autoRecs').innerHTML = '<p class="note">Add and rate a few books first.</p>'; return; }
+    e.target.textContent = 'Looking…'; e.target.disabled = true;
+    try { recState.auto = await autoRecs(); saveRecs(); } catch { toast('Could not reach Open Library.'); }
+    renderDiscover();
+    if (!recState.auto?.length) $('#autoRecs').innerHTML = '<p class="note">Nothing yet. Rate a few finished books 4 stars or more, or heart an author.</p>';
+  };
+  el.onclick = e => {
+    const add = e.target.dataset.add, skip = e.target.dataset.skip;
+    if (!add && !skip) return;
+    const [src, i] = (add || skip).split(':');
+    const r = recState[src][+i];
+    if (add) { addFromResult(r, 'want'); r.added = true; }
+    else { store.setSettings({ dismissed: [...store.settings().dismissed, bookKey(r.title, r.author)] }); recState[src].splice(+i, 1); }
+    saveRecs(); renderDiscover();
+  };
+}
+
+// ---------- stats ----------
+function renderStats() {
+  const el = $('#view-stats');
+  const books = store.all();
+  const finAll = books.filter(b => b.shelf === 'finished');
+  const fin = finAll.filter(b => b.finished);
+  const years = [...new Set([new Date().getFullYear(), ...fin.map(b => +b.finished.slice(0, 4))])].sort((a, b) => b - a);
+  const y = ui.year;
+  const inYear = b => y === 'all' || +String(b.finished).slice(0, 4) === y;
+  // All time also counts finished books with no finish date (common in imports).
+  const list = (y === 'all' ? finAll : fin.filter(inYear)).sort((a, b) => String(a.finished).localeCompare(String(b.finished)));
+  const dnf = books.filter(b => b.shelf === 'dnf' && inYear(b)).length;
+  const pages = list.reduce((s, b) => s + (b.pages || 0), 0);
+  const rated = list.filter(b => b.rating);
+  const avg = rated.length ? (rated.reduce((s, b) => s + b.rating, 0) / rated.length) : 0;
+  const goal = store.settings().goal || 0;
+  const thisYear = y === new Date().getFullYear();
+
+  const perMonth = Array(12).fill(0);
+  if (y !== 'all') list.forEach(b => { perMonth[+b.finished.slice(5, 7) - 1]++; });
+  const maxM = Math.max(1, ...perMonth);
+  const buckets = [['5 stars', v => v === 5], ['4 to 4½', v => v >= 4 && v < 5], ['3 to 3½', v => v >= 3 && v < 4], ['2 to 2½', v => v >= 2 && v < 3], ['Under 2', v => v > 0 && v < 2]].map(([l, f]) => [l, rated.filter(b => f(b.rating)).length]);
+  const maxB = Math.max(1, ...buckets.map(b => b[1]));
+  const authors = {};
+  list.forEach(b => { authors[b.author] = (authors[b.author] || 0) + 1; });
+  const topA = Object.entries(authors).sort((a, b) => b[1] - a[1]).slice(0, 6);
+  const names = new Map(books.map(b => [b.author.toLowerCase(), b.author]));
+  const hearts = store.settings().hearts.map(h => names.get(h) || h);
+  const label = y === 'all' ? 'all time' : `in ${y}`;
+  const curMonth = new Date().getMonth();
+
+  paint(el, `<div class="stats">
+    <div class="stats-top"><h2>${list.length ? `${list.length} ${list.length === 1 ? 'book' : 'books'} finished ${label}` : `No finished books ${label} yet`}</h2>
+      <label><span class="sr">Year</span><select id="yearSel">${years.map(v => `<option value="${v}" ${v === y ? 'selected' : ''}>${v}</option>`).join('')}<option value="all" ${y === 'all' ? 'selected' : ''}>All time</option></select></label></div>
+    <div class="figs">
+      <div class="fig-n"><b>${list.length}</b><span>Books finished</span></div>
+      <div class="fig-n"><b>${pages.toLocaleString()}</b><span>Pages read${list.some(b => !b.pages) ? ' (where known)' : ''}</span></div>
+      <div class="fig-n"><b>${avg ? avg.toFixed(1) : '–'}</b><span>Average rating</span></div>
+      <div class="fig-n"><b>${dnf}</b><span>Did not finish</span></div>
+    </div>
+    ${y !== 'all' && finAll.length > fin.length ? `<p class="note">${finAll.length - fin.length} finished ${finAll.length - fin.length === 1 ? 'book has' : 'books have'} no finish date, so ${finAll.length - fin.length === 1 ? 'it is' : 'they are'} counted under All time only.</p>` : ''}
+    ${thisYear ? `<div class="goal"><div class="goal-line"><span>${goal ? `${list.length} of ${goal} towards this year's goal${list.length >= goal ? '. Goal met.' : curMonth === 11 ? `. ${goal - list.length} to go this month.` : `. About ${Math.ceil((goal - list.length) / (12 - curMonth))} a month to stay on pace.`}` : 'Set a goal for the year'}</span>
+      <label style="margin-left:auto">Yearly goal <input type="number" min="0" id="goalIn" value="${goal || ''}"></label></div><div class="goal-bar"><i style="width:${goal ? Math.min(100, list.length / goal * 100) : 0}%"></i></div></div>` : ''}
+    <div class="charts">
+      ${y !== 'all' ? `<div class="chart"><h3>Books finished each month</h3><div class="months">${perMonth.map((c, i) => `<div class="m" title="${MONTHS[i]}: ${c} ${c === 1 ? 'book' : 'books'}">${c ? `<span class="v">${c}</span>` : ''}<div class="bar" style="height:${c / maxM * 82}%"></div></div>`).join('')}</div><div class="mlabels">${MONTHS.map(m => `<span>${m[0]}<span class="sr">${m.slice(1)}</span></span>`).join('')}</div></div>` : '<div class="chart"><h3>Books finished each year</h3><div class="dist">' + years.slice().reverse().map(yr => { const c = fin.filter(b => +b.finished.slice(0, 4) === yr).length; return `<div class="r"><span>${yr}</span><div class="track"><i style="width:${c / Math.max(1, ...years.map(z => fin.filter(b => +b.finished.slice(0, 4) === z).length)) * 100}%"></i></div><span class="n">${c}</span></div>`; }).join('') + '</div></div>'}
+      <div class="chart dist"><h3>How you rated them</h3>${buckets.map(([l, c]) => `<div class="r"><span>${l}</span><div class="track"><i style="width:${c / maxB * 100}%"></i></div><span class="n">${c}</span></div>`).join('')}${list.length - rated.length ? `<p class="note">${list.length - rated.length} unrated</p>` : ''}</div>
+    </div>
+    <div class="lower">
+      <div class="wall"><h3>The year on your shelf</h3>${list.length ? `<div class="wallg">${list.map(b => `<div class="cover" data-id="${esc(b.id)}" title="${esc(b.title)} by ${esc(b.author)}">${coverHTML(b, .5)}</div>`).join('')}</div>` : '<p class="note">Finished books will gather here.</p>'}</div>
+      <div class="authors"><h3>Most read authors</h3>${topA.length ? `<ol>${topA.map(([a, c]) => `<li>${esc(a)} <small>${c} ${c === 1 ? 'book' : 'books'}</small></li>`).join('')}</ol>` : '<p class="note">None yet.</p>'}
+        <h3 style="margin-top:22px">Authors you love</h3>${hearts.length ? `<ol>${hearts.map(a => `<li>${esc(a)}</li>`).join('')}</ol>` : '<p class="note">Heart an author from any book to add them here.</p>'}</div>
+    </div></div>`);
+  $('#yearSel').onchange = e => { ui.year = e.target.value === 'all' ? 'all' : +e.target.value; renderStats(); };
+  $('#goalIn')?.addEventListener('change', e => store.setSettings({ goal: Math.max(0, parseInt(e.target.value, 10) || 0) }));
+  $$('.wallg .cover', el).forEach(c => { c.onclick = () => openBook(c.dataset.id); });
+}
+
+// ---------- routing & wiring ----------
+function render() {
+  if (ui.dragging) { ui.pending = true; return; }
+  if (ui.view === 'shelves') renderShelves();
+  if (ui.view === 'stats') renderStats();
+}
+let raf;
+store.subscribe(() => { cancelAnimationFrame(raf); raf = requestAnimationFrame(render); clearTimeout(logTimer); logTimer = setTimeout(afterSync, 600); });
+
+// Books finished in Apple Books arrive marked needsLog: ask for a rating, one at a time,
+// and look up covers for anything new.
+let logTimer;
+function afterSync() {
+  if (store.all().some(b => !b.coverChecked)) queueEnrich();
+  if (ui.view !== 'shelves' || ui.dragging || document.querySelector('dialog[open]') || document.body.classList.contains('locked')) return;
+  const b = store.all().find(x => x.needsLog);
+  if (!b) return;
+  openBook(b.id, true, () => {
+    const cur = store.get(b.id);
+    if (cur?.needsLog) { const { needsLog, ...rest } = cur; store.put(rest); }
+    toast(`${b.title} was marked finished in Apple Books`);
+  });
+}
+
+function route() {
+  const v = location.hash.slice(1);
+  ui.view = ['shelves', 'discover', 'stats'].includes(v) ? v : 'shelves';
+  for (const s of ['shelves', 'discover', 'stats']) $(`#view-${s}`).hidden = s !== ui.view;
+  $$('.tabs a').forEach(a => { if (a.dataset.view === ui.view) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
+  if (ui.view === 'discover') renderDiscover(); else render();
+  window.scrollTo(0, 0);
+}
+window.addEventListener('hashchange', route);
+document.addEventListener('pointerup', () => { if (ui.pending && !ui.dragging) { ui.pending = false; setTimeout(render, 50); } });
+
+function act(a) {
+  if (a === 'import') openImport();
+  if (a === 'add') openAdd();
+  if (a === 'export') exportBackup();
+  if (a === 'restore') pickFile('json');
+  if (a === 'sample') {
+    const have = new Set(store.all().map(b => bookKey(b.title, b.author)));
+    const list = SAMPLE.map((s, i) => store.newBook({ ...s, sample: true, order: i })).filter(b => !have.has(bookKey(b.title, b.author)));
+    store.putMany(list);
+    const st = store.settings();
+    store.setSettings({ hearts: [...new Set([...st.hearts, 'kazuo ishiguro', 'patrick modiano'])] });
+    toast(`Added ${list.length} sample books. Remove them any time.`);
+    queueEnrich();
+  }
+  if (a === 'clearSample') { const snap = store.snapshot(); store.all().filter(b => b.sample).forEach(b => store.remove(b.id)); toast('Sample books removed', () => store.restore(snap)); }
+  if (a === 'signout') { store.signOut().then(() => toast('Signed out')); }
+  if (a === 'wipe') confirmBox('Clear everything?', store.currentUser() ? 'This removes every book, review and setting from your account, on all your devices. Download a backup first if you might want them back.' : 'This removes every book, review and setting saved in this browser. Download a backup first if you might want them back.', 'Clear everything', () => { store.wipe(); toast('Everything cleared'); });
+}
+
+document.addEventListener('click', e => {
+  const a = e.target.closest('[data-act]');
+  if (a) { $('#menu').hidden = true; $('#menuBtn').setAttribute('aria-expanded', 'false'); act(a.dataset.act); return; }
+  const ex = e.target.closest('[data-expand]');
+  if (ex) { const id = ex.dataset.expand; ui.expanded.has(id) ? ui.expanded.delete(id) : ui.expanded.add(id); renderShelves(); return; }
+  const card = e.target.closest('#view-shelves .book');
+  if (card) openBook(card.dataset.id);
+  if (!e.target.closest('#menu, #menuBtn')) { $('#menu').hidden = true; $('#menuBtn').setAttribute('aria-expanded', 'false'); }
+});
+document.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && e.target.matches?.('#view-shelves .book')) openBook(e.target.dataset.id);
+  if (e.key === 'Escape' && !$('#menu').hidden) { $('#menu').hidden = true; $('#menuBtn').focus(); }
+});
+document.addEventListener('change', e => { if (e.target.id === 'finSort') { ui.finSort = e.target.value; renderShelves(); } });
+$('#menuBtn').onclick = () => { const m = $('#menu'); m.hidden = !m.hidden; $('#menuBtn').setAttribute('aria-expanded', String(!m.hidden)); };
+$('#addBtn').onclick = openAdd;
+$('#q').oninput = e => { ui.q = e.target.value.trim().toLowerCase(); if (ui.view !== 'shelves') location.hash = 'shelves'; renderShelves(); };
+
+// ---------- sign-in (only when syncing is set up) ----------
+const STATUS_TEXT = { saved: 'All changes saved to your account.', syncing: 'Saving…', pending: 'Saving…', offline: 'Offline. Changes will save when you reconnect.', 'signed-out': '', local: 'Saved in this browser only.' };
+let syncState = 'local';
+function drawAccount() {
+  const u = store.currentUser();
+  $('#acct').innerHTML = store.syncEnabled() && u ? `Signed in as <b>${esc(u.email)}</b><br><span>${esc(STATUS_TEXT[syncState] || '')}</span>` : `<span>${esc(STATUS_TEXT.local)}</span>`;
+  $('[data-act=signout]').hidden = !(store.syncEnabled() && u);
+}
+store.onStatus(s => { syncState = s; drawAccount(); });
+
+function showAuth(show) {
+  document.body.classList.toggle('locked', show);
+  let el = $('#view-auth');
+  if (!show) { el?.remove(); return; }
+  if (!el) { el = document.createElement('section'); el.id = 'view-auth'; el.className = 'auth'; $('main').prepend(el); }
+  let mode = 'in';
+  const draw = msg => {
+    el.innerHTML = `<h2>${mode === 'up' ? 'Create your account' : mode === 'reset' ? 'Reset your password' : 'Sign in to your library'}</h2>
+      <p class="note">${mode === 'up' ? 'Your books will sync between your computer and phone.' : mode === 'reset' ? 'We will email you a link to choose a new password.' : 'Your shelves, reviews and stats, on every device.'}</p>
+      <form id="authForm" class="fields" style="grid-template-columns:1fr">
+        <label class="f"><span>Email</span><input id="aEmail" type="email" autocomplete="email" required></label>
+        ${mode !== 'reset' ? `<label class="f"><span>Password</span><input id="aPass" type="password" minlength="8" autocomplete="${mode === 'up' ? 'new-password' : 'current-password'}" required>${mode === 'up' ? '<span class="hint">At least 8 characters</span>' : ''}</label>` : ''}
+        <div class="f"><button class="btn primary">${mode === 'up' ? 'Create account' : mode === 'reset' ? 'Send reset link' : 'Sign in'}</button></div>
+        <p class="status" id="aMsg" role="alert">${esc(msg || '')}</p>
+      </form>
+      <p>${mode === 'in' ? '<button class="link" data-m="up">First time here? Create your account</button> &nbsp; <button class="link" data-m="reset">Forgot your password?</button>' : '<button class="link" data-m="in">Back to sign in</button>'}</p>`;
+    $$('[data-m]', el).forEach(b => { b.onclick = () => { mode = b.dataset.m; draw(); }; });
+    $('#authForm', el).onsubmit = async e => {
+      e.preventDefault();
+      const email = $('#aEmail', el).value.trim(), pass = $('#aPass', el)?.value || '';
+      const btn = $('button.primary', el); btn.disabled = true; $('#aMsg', el).textContent = 'One moment…';
+      try {
+        if (mode === 'in') await store.signIn(email, pass);
+        else if (mode === 'up') { const confirm = await store.signUp(email, pass); if (confirm) { mode = 'in'; draw('Check your email and click the confirmation link, then sign in here.'); return; } }
+        else { await store.resetPassword(email); mode = 'in'; draw('If that email has an account, a reset link is on its way.'); return; }
+      } catch (err) { $('#aMsg', el).textContent = err.message || 'Something went wrong. Try again.'; btn.disabled = false; }
+    };
+  };
+  draw();
+}
+
+window.addEventListener('rr-recovery', () => {
+  const dlg = $('#confirmDlg');
+  dlg.innerHTML = `<form method="dialog" id="pwForm"><div class="dlg-head"><h2>Choose a new password</h2></div><div class="dlg-body"><label class="f"><span>New password</span><input id="newPw" type="password" minlength="8" autocomplete="new-password" required></label><p class="status" id="pwMsg"></p></div>
+    <div class="dlg-foot"><button class="btn primary" id="pwSave">Save password</button></div></form>`;
+  $('#pwForm').onsubmit = async e => {
+    e.preventDefault();
+    try { await store.updatePassword($('#newPw').value); dlg.close(); toast('Password updated'); }
+    catch (err) { $('#pwMsg').textContent = err.message; }
+  };
+  dlg.showModal();
+});
+
+store.load();
+route();
+drawAccount();
+store.initSync(u => {
+  showAuth(store.syncEnabled() && !u);
+  drawAccount();
+  if (!store.syncEnabled() || u) { route(); queueEnrich(); }
+});
