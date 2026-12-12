@@ -272,6 +272,19 @@ function openBook(id, logging = false, onDone) {
       + (qs.length > 5 && !allQuotes ? `<li class="qmore"><button type="button" class="link" id="qMore">Show all ${qs.length} quotes</button></li>` : '');
   };
   sync(); drawQuotes();
+  // A date picker opens on the date already in the box, or on today when it's empty. So when
+  // you tap an empty Finished box after entering a start date, put the start date in first:
+  // the calendar then opens on the month you started. Left untouched, it's taken out again.
+  const fS = $('#fStarted', dlg), fF = $('#fFinished', dlg);
+  let primed = '';
+  const prime = () => { if (!fF.value && fS.value) { fF.value = fS.value; primed = fS.value; } };
+  fF.addEventListener('pointerdown', prime);
+  fF.addEventListener('focus', prime);
+  fF.addEventListener('change', () => { primed = ''; });
+  fF.addEventListener('blur', () => { if (primed && fF.value === primed) fF.value = ''; primed = ''; });
+  // A book can't be finished before it was started.
+  const limits = () => { fF.min = fS.value || ''; fS.max = fF.value || ''; };
+  fS.addEventListener('change', limits); fF.addEventListener('change', limits); limits();
   $('#fPlaces', dlg).onchange = e => {
     const { countries, unknown } = parsePlaces(e.target.value);
     $('#placesHint', dlg).textContent = unknown.length ? `Not recognised, so left off the map: ${unknown.join(', ')}` : countries.length ? `On the map as: ${countries.map(placeName).join(', ')}` : 'Shown on the map in Stats. Separate with commas; cities work too.';
