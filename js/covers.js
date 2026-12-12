@@ -3,8 +3,10 @@
 
 export const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+import { countriesFrom } from './places.js';
+
 const OL = 'https://openlibrary.org';
-const FIELDS = 'key,title,author_name,author_alternative_name,cover_i,first_publish_year,number_of_pages_median,isbn,subject,editions,editions.title,editions.cover_i,editions.language';
+const FIELDS = 'key,title,author_name,author_alternative_name,cover_i,first_publish_year,number_of_pages_median,isbn,subject,place,editions,editions.title,editions.cover_i,editions.language';
 
 export const olCover = (id, size = 'L') => `https://covers.openlibrary.org/b/id/${id}-${size}.jpg`;
 
@@ -34,6 +36,7 @@ function mapDoc(d) {
     pages: d.number_of_pages_median || 0,
     isbn: (d.isbn || []).find(i => i.length === 13) || (d.isbn || [])[0] || '',
     subjects: (d.subject || []).slice(0, 12),
+    places: (d.place || []).slice(0, 24),
   };
 }
 
@@ -122,7 +125,8 @@ export async function appleCovers(title, author) {
 export async function enrich(book) {
   const patch = { coverChecked: true };
   let hit = null;
-  if (!book.olKey || !book.subjects?.length || !book.cover) hit = await findOne(book.title, book.author);
+  if (!book.olKey || !book.subjects?.length || !book.cover || book.places === undefined) hit = await findOne(book.title, book.author);
+  if (hit && book.places === undefined) patch.places = countriesFrom(hit.places, hit.subjects);
   if (hit) {
     if (!book.olKey) patch.olKey = hit.olKey;
     if (!book.pages && hit.pages) patch.pages = hit.pages;

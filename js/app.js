@@ -4,6 +4,8 @@ import { parseCSV } from './importer.js';
 import { autoRecs, claudePrompt, parseReply, resolve, bookKey } from './recs.js';
 import { SAMPLE } from './sample.js';
 import { seriesList, seriesOf } from './series.js';
+import { parsePlaces, countriesFrom, show as placeName, COUNTRIES } from './places.js';
+import { drawMap, mapReady } from './map.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -227,6 +229,8 @@ function openBook(id, logging = false, onDone) {
           <div class="f wide" data-on="reading dnf"><span>Where you are</span><div class="pg">Page <input type="number" inputmode="numeric" min="0" id="fProgress" value="${d.progress || ''}"> of <input type="number" inputmode="numeric" min="0" id="fPages" value="${d.pages || ''}"></div></div>
           <div class="f wide" data-on="finished dnf"><span>Rating</span><div id="rateBox">${rateHTML(d.rating)}</div></div>
           <label class="f wide" data-on="finished dnf"><span>Review</span><textarea id="fReview" maxlength="1200" placeholder="A few sentences: what stayed with you?">${esc(d.review)}</textarea></label>
+          <label class="f wide"><span>Places</span><input id="fPlaces" list="countryList" value="${esc((d.places || []).map(placeName).join(', '))}" placeholder="Countries it's set in or about, e.g. Germany, Russia"><span class="hint" id="placesHint">Shown on the map in Stats. Separate with commas; cities work too.</span></label>
+          <datalist id="countryList">${COUNTRIES.map(c => `<option value="${esc(placeName(c))}">`).join('')}</datalist>
           <label class="f wide"><span>Tags</span><input id="fTags" value="${esc((d.tags || []).join(', '))}" placeholder="e.g. slow burn, Berlin, classics"><span class="hint">Separate with commas</span></label>
         </div>
         <h4 class="section-label">Quotes</h4>
@@ -268,6 +272,10 @@ function openBook(id, logging = false, onDone) {
       + (qs.length > 5 && !allQuotes ? `<li class="qmore"><button type="button" class="link" id="qMore">Show all ${qs.length} quotes</button></li>` : '');
   };
   sync(); drawQuotes();
+  $('#fPlaces', dlg).onchange = e => {
+    const { countries, unknown } = parsePlaces(e.target.value);
+    $('#placesHint', dlg).textContent = unknown.length ? `Not recognised, so left off the map: ${unknown.join(', ')}` : countries.length ? `On the map as: ${countries.map(placeName).join(', ')}` : 'Shown on the map in Stats. Separate with commas; cities work too.';
+  };
 
   $('#fShelf', dlg).onchange = e => {
     applyMove(d, e.target.value);
@@ -330,6 +338,7 @@ function openBook(id, logging = false, onDone) {
     d.pages = Math.max(0, parseInt($('#fPages', dlg).value, 10) || 0);
     d.review = $('#fReview', dlg).value.trim();
     d.tags = $('#fTags', dlg).value.split(',').map(t => t.trim()).filter(Boolean);
+    d.places = parsePlaces($('#fPlaces', dlg).value).countries;
     const nt = $('#fTitle', dlg).value.trim(), na = $('#fAuthor', dlg).value.trim();
     if (nt && na && (nt !== d.title || na !== d.author)) { d.title = nt; d.author = na; if (!d.coverLocked) { d.cover = ''; d.coverChecked = false; d.olKey = ''; d.subjects = []; } }
     d.year = parseInt($('#fYear', dlg).value, 10) || 0;
@@ -479,7 +488,7 @@ function openAdd() {
 }
 
 function addFromResult(r, to = 'want') {
-  const b = store.newBook({ title: r.title, author: r.author, olKey: r.olKey || '', isbn: r.isbn || '', pages: r.pages || 0, year: r.year || 0, subjects: r.subjects || [], cover: r.coverId ? olCover(r.coverId) : '', coverChecked: !!r.coverId, order: -Date.now() });
+  const b = store.newBook({ title: r.title, author: r.author, olKey: r.olKey || '', isbn: r.isbn || '', pages: r.pages || 0, year: r.year || 0, subjects: r.subjects || [], places: r.places ? countriesFrom(r.places, r.subjects) : undefined, cover: r.coverId ? olCover(r.coverId) : '', coverChecked: !!r.coverId, order: -Date.now() });
   applyMove(b, to);
   store.put(b);
   toast(`Added ${b.title} to ${SHELF_NAME[to]}`);
@@ -801,6 +810,7 @@ function renderStats() {
       ${y !== 'all' ? `<div class="chart"><h3>Books finished each month</h3><div class="months">${perMonth.map((c, i) => `<div class="m" title="${MONTHS[i]}: ${c} ${c === 1 ? 'book' : 'books'}">${c ? `<span class="v">${c}</span>` : ''}<div class="bar" style="height:${c / maxM * 82}%"></div></div>`).join('')}</div><div class="mlabels">${MONTHS.map(m => `<span>${m[0]}<span class="sr">${m.slice(1)}</span></span>`).join('')}</div></div>` : '<div class="chart"><h3>Books finished each year</h3><div class="dist">' + years.slice().reverse().map(yr => { const c = fin.filter(b => +b.finished.slice(0, 4) === yr).length; return `<div class="r"><span>${yr}</span><div class="track"><i style="width:${c / Math.max(1, ...years.map(z => fin.filter(b => +b.finished.slice(0, 4) === z).length)) * 100}%"></i></div><span class="n">${c}</span></div>`; }).join('') + '</div></div>'}
       <div class="chart dist"><h3>How you rated them</h3>${buckets.map(([l, c]) => `<div class="r"><span>${l}</span><div class="track"><i style="width:${c / maxB * 100}%"></i></div><span class="n">${c}</span></div>`).join('')}${list.length - rated.length ? `<p class="note">${list.length - rated.length} unrated. <button type="button" class="link" data-act="quickrate">Rate them now</button></p>` : ''}</div>
     </div>
+    ${mapSection(list, label)}
     <div class="lower">
       <div class="wall"><h3>The year on your shelf</h3>${list.length ? `<div class="wallg">${list.map(b => `<div class="cover" data-id="${esc(b.id)}" title="${esc(b.title)} by ${esc(b.author)}">${coverHTML(b, .5)}</div>`).join('')}</div>` : '<p class="note">Finished books will gather here.</p>'}</div>
       <div class="authors"><h3>Most read authors</h3>${topA.length ? `<ol>${topA.map(([a, c]) => `<li>${esc(a)} <small>${c} ${c === 1 ? 'book' : 'books'}</small></li>`).join('')}</ol>` : '<p class="note">None yet.</p>'}
@@ -809,6 +819,55 @@ function renderStats() {
   $('#yearSel').onchange = e => { ui.year = e.target.value === 'all' ? 'all' : +e.target.value; renderStats(); };
   $('#goalIn')?.addEventListener('change', e => store.setSettings({ goal: Math.max(0, parseInt(e.target.value, 10) || 0) }));
   $$('.wallg .cover', el).forEach(c => { c.onclick = () => openBook(c.dataset.id); });
+  wireMap(el, list);
+}
+
+// ---------- reading map ----------
+function mapSection(list, label) {
+  const counts = {};
+  list.forEach(b => (b.places || []).forEach(c => { counts[c] = (counts[c] || 0) + 1; }));
+  const ranked = Object.entries(counts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const placed = list.filter(b => b.places?.length).length;
+  const sel = ui.mapSel && counts[ui.mapSel] ? ui.mapSel : '';
+  const books = sel ? list.filter(b => b.places?.includes(sel)) : [];
+  return `<section class="mapsec">
+    <div class="map-head"><h3>Where your reading has taken you</h3>
+      <span class="note">${ranked.length ? `${ranked.length} ${ranked.length === 1 ? 'country' : 'countries'} across ${placed} ${placed === 1 ? 'book' : 'books'} finished ${label}` : `No places yet for books finished ${label}`}</span></div>
+    <div class="map-grid">
+      <div class="map-box" id="mapBox">${mapReady() ? drawMap(counts, sel) : '<p class="note map-wait">Drawing the map…</p>'}<div class="map-tip" id="mapTip" hidden></div></div>
+      <div class="map-side">
+        <div class="map-key" aria-label="Key"><span><i class="k0"></i>None</span><span><i class="k1"></i>1</span><span><i class="k2"></i>2–3</span><span><i class="k3"></i>4–7</span><span><i class="k4"></i>8+</span></div>
+        ${ranked.length ? `<ol class="map-rank">${ranked.slice(0, 12).map(([c, n]) => `<li><button type="button" class="link ${c === sel ? 'on' : ''}" data-country="${esc(c)}">${esc(placeName(c))}</button><small>${n}</small></li>`).join('')}</ol>${ranked.length > 12 ? `<p class="note">and ${ranked.length - 12} more</p>` : ''}` : ''}
+        ${list.length - placed ? `<p class="note">${list.length - placed} of these books have no places. Add them under Places in any book.</p>` : ''}
+      </div>
+    </div>
+    ${sel ? `<div class="map-books"><h4>${esc(placeName(sel))} <button type="button" class="link" data-country="">Clear</button></h4><div class="wallg">${books.map(b => `<div class="cover" data-id="${esc(b.id)}" title="${esc(b.title)} by ${esc(b.author)}">${coverHTML(b, .5)}</div>`).join('')}</div></div>` : ''}
+  </section>`;
+}
+function wireMap(el, list) {
+  const box = $('#mapBox', el); if (!box) return;
+  if (!mapReady()) { drawMap({}, '').then?.(() => { if (ui.view === 'stats') renderStats(); }); }
+  const tip = $('#mapTip', el);
+  const counts = {};
+  list.forEach(b => (b.places || []).forEach(c => { counts[c] = (counts[c] || 0) + 1; }));
+  box.onpointermove = e => {
+    const c = e.target.closest?.('[data-c]')?.dataset.c;
+    if (!c) { tip.hidden = true; return; }
+    const r = box.getBoundingClientRect();
+    tip.hidden = false;
+    tip.textContent = `${placeName(c)}: ${counts[c] ? `${counts[c]} ${counts[c] === 1 ? 'book' : 'books'}` : 'none yet'}`;
+    tip.style.left = Math.min(r.width - 150, Math.max(0, e.clientX - r.left + 12)) + 'px';
+    tip.style.top = (e.clientY - r.top + 14) + 'px';
+  };
+  box.onpointerleave = () => { tip.hidden = true; };
+  el.querySelector('.mapsec').onclick = e => {
+    const t = e.target.closest('[data-c], [data-country]'); if (!t) return;
+    const c = t.dataset.c ?? t.dataset.country;
+    if (t.dataset.c && !counts[c]) return;
+    ui.mapSel = ui.mapSel === c ? '' : c;
+    renderStats();
+  };
+  $$('.map-books .cover', el).forEach(c => { c.onclick = () => openBook(c.dataset.id); });
 }
 
 // ---------- routing & wiring ----------
