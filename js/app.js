@@ -260,8 +260,12 @@ function openBook(id, logging = false, onDone) {
     else if (stash) { $('#fStarted', dlg).value = stash.s; $('#fFinished', dlg).value = stash.f; }
     sync();
   };
+  let allQuotes = false;
   const drawQuotes = () => {
-    $('#quotes', dlg).innerHTML = (d.quotes || []).map((q, i) => `<li><span>“${esc(q.text)}”</span>${q.page ? `<small>p. ${esc(q.page)}</small>` : ''}<button type="button" class="link" data-rmq="${i}" aria-label="Remove quote">Remove</button></li>`).join('') || '<li style="border:0;padding:0;color:var(--mute)">None yet.</li>';
+    const qs = d.quotes || [];
+    const shown = allQuotes ? qs : qs.slice(0, 5);
+    $('#quotes', dlg).innerHTML = (shown.map((q, i) => `<li><span>“${esc(q.text)}”${q.note ? `<em class="qnote">${esc(q.note)}</em>` : ''}</span>${q.page ? `<small>p. ${esc(q.page)}</small>` : q.from === 'apple' ? '<small class="qsrc">Apple Books</small>' : ''}<button type="button" class="link" data-rmq="${i}" aria-label="Remove quote">Remove</button></li>`).join('') || '<li style="border:0;padding:0;color:var(--mute)">None yet.</li>')
+      + (qs.length > 5 && !allQuotes ? `<li class="qmore"><button type="button" class="link" id="qMore">Show all ${qs.length} quotes</button></li>` : '');
   };
   sync(); drawQuotes();
 
@@ -287,7 +291,10 @@ function openBook(id, logging = false, onDone) {
     d.quotes = [...(d.quotes || []), { text, page: $('#qPage', dlg).value.trim() }];
     $('#qText', dlg).value = ''; $('#qPage', dlg).value = ''; drawQuotes();
   };
-  $('#quotes', dlg).onclick = e => { const i = e.target.dataset.rmq; if (i !== undefined) { d.quotes.splice(+i, 1); drawQuotes(); } };
+  $('#quotes', dlg).onclick = e => {
+    if (e.target.id === 'qMore') { allQuotes = true; drawQuotes(); return; }
+    const i = e.target.dataset.rmq; if (i !== undefined) { d.quotes.splice(+i, 1); drawQuotes(); }
+  };
   $('#altBtn', dlg).onclick = async e => {
     const box = $('#alts', dlg); box.hidden = false; e.target.disabled = true;
     box.innerHTML = '<span class="note">Looking for other editions…</span>';
@@ -632,6 +639,17 @@ function confirmBox(title, body, okLabel, onOk) {
   dlg.returnValue = ''; dlg.showModal();
 }
 
+// ---------- quote of the day ----------
+// One of your own quotes and highlights, the same all day, a different one tomorrow.
+function quoteOfDay() {
+  const pool = store.all().flatMap(b => (b.quotes || []).filter(q => q.text && q.text.length <= 420).map(q => ({ q, b })));
+  if (!pool.length) return '';
+  const day = Math.floor(Date.now() / 864e5);
+  const { q, b } = pool[(day * 2654435761 % 4294967296) % pool.length];
+  return `<figure class="qotd"><blockquote>“${esc(q.text)}”</blockquote>
+    <figcaption>From <button type="button" class="link" data-sbook="${esc(b.id)}"><i>${esc(b.title)}</i></button>, ${esc(b.author)}<span class="note"> · one of ${pool.length} passages you've kept</span></figcaption></figure>`;
+}
+
 // ---------- series ----------
 const SHELF_MARK = { finished: 'Read', reading: 'Reading', want: 'Want to read', dnf: 'Set aside' };
 function seriesRow(s) {
@@ -673,7 +691,7 @@ function renderDiscover() {
   const n = store.all().length;
   const series = seriesList(store.all());
   const active = series.filter(s => !s.done), done = series.filter(s => s.done);
-  el.innerHTML = `${series.length ? `<section class="series-wrap"><h2 class="series-title">Your series</h2>
+  el.innerHTML = `${quoteOfDay()}${series.length ? `<section class="series-wrap"><h2 class="series-title">Your series</h2>
       <p class="note">${active.length ? `What comes next in the series on your shelves, and the books you don't have yet.` : 'Every series on your shelves is finished.'}</p>
       ${active.map(seriesRow).join('')}
       ${done.length ? `<details class="series-done"><summary class="link">${done.length} finished ${done.length === 1 ? 'series' : 'series'}: ${esc(done.map(s => s.name).join(', '))}</summary>${done.map(seriesRow).join('')}</details>` : ''}
