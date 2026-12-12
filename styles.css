@@ -292,3 +292,16 @@ main{padding:8px max(4vw,16px,env(safe-area-inset-right,0px)) calc(60px + env(sa
 .auth h2{margin:0 0 6px;font-size:32px;font-weight:400;line-height:1.1}
 .auth .fields{margin-top:18px}
 body.locked .view,body.locked .tabs,body.locked .mast-actions{display:none!important}
+
+/* quick-rate */
+.qr{text-align:center}
+.qr .book{width:min(190px,48vw);margin:4px auto 0;cursor:default}
+.qr h3{margin:16px 0 0;font-size:26px;line-height:1.1;letter-spacing:-.01em}
+.qr .by{margin:4px 0 14px;font-style:italic;color:var(--mute)}
+.qr .rate{flex-direction:column;gap:4px}
+.qr .rate .stars{font-size:44px}
+.qr .qr-hint{font-size:14px;margin-top:10px}
+.qr-done{font-size:26px;margin:10px 0 6px}
+.qr-dlg .dlg-head .note{font-size:15px}
+.qr-dlg .dlg-foot .left .link:disabled{opacity:.4;cursor:default}
+@media (max-width:600px){.qr .rate .stars{font-size:38px;letter-spacing:2px}.qr h3{font-size:23px}}

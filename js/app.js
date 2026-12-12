@@ -126,6 +126,7 @@ function renderShelves() {
     html += `<section class="shelf ${s.id}" aria-labelledby="h-${s.id}">
       <div class="shelf-head"><h2 id="h-${s.id}">${s.name}</h2><span class="count">${count}</span>
         <div class="tools">
+          ${s.id === 'finished' && list.some(b => !b.rating) ? `<button type="button" class="link" data-act="quickrate">Rate ${list.filter(b => !b.rating).length} unrated</button>` : ''}
           ${s.id === 'finished' && list.length > 1 ? `<label><span class="sr">Sort finished books</span><select id="finSort">${[['recent', 'Most recent'], ['rating', 'Highest rated'], ['title', 'Title'], ['author', 'Author']].map(([v, l]) => `<option value="${v}" ${ui.finSort === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>` : ''}
         </div></div>
        <div class="row ${list.length ? '' : 'is-empty'}" data-shelf="${s.id}" data-empty="${esc(s.empty)}">${list.map(b => bookCard(b).replace('<article', matches(b, ui.q) ? '<article' : '<article hidden')).join('')}</div>
@@ -335,6 +336,59 @@ function openBook(id, logging = false, onDone) {
   dlg.returnValue = '';
   dlg.showModal();
   if (logging) setTimeout(() => $('.rate-hit button', dlg)?.focus(), 50);
+}
+
+// ---------- quick-rate ----------
+// One unrated finished book at a time: tap the stars (or press 1 to 5) and the next one appears.
+function openQuickRate() {
+  const dlg = $('#rateDlg');
+  const queue = sorted('finished').filter(b => !b.rating).map(b => b.id);
+  if (!queue.length) { toast('Every finished book has a rating.'); return; }
+  let i = 0, rated = 0, timer;
+  const head = n => `<div class="dlg-head"><h2>Rate your books</h2>${n ? `<span class="note">${n}</span>` : ''}<button class="x" type="button" aria-label="Close">×</button></div>`;
+  const draw = () => {
+    clearTimeout(timer);
+    if (i >= queue.length) {
+      dlg.innerHTML = `${head('')}<div class="dlg-body qr"><p class="qr-done">${rated ? `${rated} ${rated === 1 ? 'book' : 'books'} rated.` : 'Nothing rated this time.'}</p>
+        <p class="note">${queue.filter(id => !store.get(id)?.rating).length ? 'Skipped books stay unrated. Open quick-rate again any time.' : 'Every finished book now has a rating.'}</p></div>
+        <div class="dlg-foot"><button class="btn primary" type="button" data-close>Done</button></div>`;
+      return;
+    }
+    const b = store.get(queue[i]);
+    if (!b) { i++; draw(); return; }
+    dlg.innerHTML = `${head(`${i + 1} of ${queue.length}`)}
+      <div class="dlg-body qr"><div class="book"><div class="cover">${coverHTML(b, 1.25)}</div></div>
+        <h3>${esc(b.title)}</h3><p class="by">${esc(b.author)}${b.finished ? ` · finished ${fmtMonth(b.finished)}` : ''}</p>
+        <div id="qrRate">${rateHTML(b.rating || 0)}</div>
+        <p class="note qr-hint">Tap a star, or press 1 to 5. Tap the left half of a star for a half.</p></div>
+      <div class="dlg-foot"><div class="left"><button class="link" type="button" id="qrBack" ${i ? '' : 'disabled'}>Back</button></div>
+        <button class="btn quiet" type="button" id="qrSkip">Skip</button><button class="btn" type="button" data-close>Finish for now</button></div>`;
+    const rb = $('#qrRate', dlg);
+    const set = v => {
+      const cur = store.get(b.id); if (!cur) return;
+      const had = !!cur.rating;
+      store.put({ ...cur, rating: v });
+      if (!had) rated++;
+      rb.innerHTML = rateHTML(v);
+      timer = setTimeout(() => { i++; draw(); }, 380);
+    };
+    rb.onclick = e => { const v = +e.target.dataset?.v; if (v) set(v); };
+    rb.onmouseover = e => { const v = e.target.dataset?.v; if (v) $('.stars', rb).style.setProperty('--v', v); };
+    rb.onmouseleave = () => { const s = $('.stars', rb); if (s) s.style.setProperty('--v', store.get(b.id)?.rating || 0); };
+    $('#qrSkip', dlg).onclick = () => { i++; draw(); };
+    $('#qrBack', dlg).onclick = () => { if (i) { i--; draw(); } };
+    dlg.set = set;
+  };
+  dlg.onclick = e => { if (e.target.closest('[data-close], .x')) dlg.close(); };
+  dlg.onkeydown = e => {
+    if (i >= queue.length) return;
+    if (/^[1-5]$/.test(e.key)) { e.preventDefault(); dlg.set?.(+e.key); }
+    if (e.key === 'ArrowRight') { e.preventDefault(); i++; draw(); }
+    if (e.key === 'ArrowLeft' && i) { e.preventDefault(); i--; draw(); }
+  };
+  dlg.onclose = () => { clearTimeout(timer); if (rated) toast(`${rated} ${rated === 1 ? 'book' : 'books'} rated`); };
+  draw();
+  dlg.showModal();
 }
 
 // ---------- add a book ----------
@@ -604,7 +658,7 @@ function renderStats() {
       <label style="margin-left:auto">Yearly goal <input type="number" min="0" id="goalIn" value="${goal || ''}"></label></div><div class="goal-bar"><i style="width:${goal ? Math.min(100, list.length / goal * 100) : 0}%"></i></div></div>` : ''}
     <div class="charts">
       ${y !== 'all' ? `<div class="chart"><h3>Books finished each month</h3><div class="months">${perMonth.map((c, i) => `<div class="m" title="${MONTHS[i]}: ${c} ${c === 1 ? 'book' : 'books'}">${c ? `<span class="v">${c}</span>` : ''}<div class="bar" style="height:${c / maxM * 82}%"></div></div>`).join('')}</div><div class="mlabels">${MONTHS.map(m => `<span>${m[0]}<span class="sr">${m.slice(1)}</span></span>`).join('')}</div></div>` : '<div class="chart"><h3>Books finished each year</h3><div class="dist">' + years.slice().reverse().map(yr => { const c = fin.filter(b => +b.finished.slice(0, 4) === yr).length; return `<div class="r"><span>${yr}</span><div class="track"><i style="width:${c / Math.max(1, ...years.map(z => fin.filter(b => +b.finished.slice(0, 4) === z).length)) * 100}%"></i></div><span class="n">${c}</span></div>`; }).join('') + '</div></div>'}
-      <div class="chart dist"><h3>How you rated them</h3>${buckets.map(([l, c]) => `<div class="r"><span>${l}</span><div class="track"><i style="width:${c / maxB * 100}%"></i></div><span class="n">${c}</span></div>`).join('')}${list.length - rated.length ? `<p class="note">${list.length - rated.length} unrated</p>` : ''}</div>
+      <div class="chart dist"><h3>How you rated them</h3>${buckets.map(([l, c]) => `<div class="r"><span>${l}</span><div class="track"><i style="width:${c / maxB * 100}%"></i></div><span class="n">${c}</span></div>`).join('')}${list.length - rated.length ? `<p class="note">${list.length - rated.length} unrated. <button type="button" class="link" data-act="quickrate">Rate them now</button></p>` : ''}</div>
     </div>
     <div class="lower">
       <div class="wall"><h3>The year on your shelf</h3>${list.length ? `<div class="wallg">${list.map(b => `<div class="cover" data-id="${esc(b.id)}" title="${esc(b.title)} by ${esc(b.author)}">${coverHTML(b, .5)}</div>`).join('')}</div>` : '<p class="note">Finished books will gather here.</p>'}</div>
@@ -654,6 +708,7 @@ document.addEventListener('pointerup', () => { if (ui.pending && !ui.dragging) {
 function act(a) {
   if (a === 'import') openImport();
   if (a === 'add') openAdd();
+  if (a === 'quickrate') openQuickRate();
   if (a === 'export') exportBackup();
   if (a === 'restore') pickFile('json');
   if (a === 'sample') {
