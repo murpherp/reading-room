@@ -3,6 +3,7 @@ import { esc, coverHTML, designedCover, olCover, searchBooks, enrich, altCovers 
 import { parseCSV } from './importer.js';
 import { autoRecs, claudePrompt, parseReply, resolve, bookKey } from './recs.js';
 import { SAMPLE } from './sample.js';
+import { seriesList, seriesOf } from './series.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -212,6 +213,7 @@ function openBook(id, logging = false, onDone) {
       <div class="main">
         <h3>${esc(d.title)}</h3>
         <div class="by"><span>${esc(d.author)}</span><button type="button" class="heart" id="heart" aria-pressed="${store.isHearted(d.author)}">${HEART}<span>${store.isHearted(d.author) ? 'Favourite author' : 'Love this author'}</span></button></div>
+        ${seriesLine(d)}
         <div class="fields">
           <label class="f"><span>Shelf</span><select id="fShelf">${SHELVES.map(s => `<option value="${s.id}" ${s.id === d.shelf ? 'selected' : ''}>${s.name}</option>`).join('')}</select></label>
           <label class="f"><span>Format</span><select id="fFormat">${[['', 'Not set'], ['paper', 'Paper'], ['ebook', 'Ebook'], ['audio', 'Audiobook']].map(([v, l]) => `<option value="${v}" ${d.format === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
@@ -233,6 +235,8 @@ function openBook(id, logging = false, onDone) {
             <label class="f"><span>Author</span><input id="fAuthor" value="${esc(d.author)}"></label>
             <label class="f"><span>Published</span><input id="fYear" type="number" value="${d.year || ''}"></label>
             <label class="f"><span>Added</span><input id="fAdded" type="date" value="${esc(d.added)}"></label>
+            <label class="f"><span>Series</span><input id="fSeries" value="${esc(d.series?.name || '')}" placeholder="e.g. Cormoran Strike"></label>
+            <label class="f"><span>Number in series</span><input id="fSeriesN" type="number" min="0" step="0.5" value="${d.series?.n || ''}"></label>
           </div></details>
       </div></div></div>
     <div class="dlg-foot"><div class="left"><button type="button" class="link danger" id="delBtn">Remove book</button>${d.shelf === 'finished' ? '<button type="button" class="link" id="rereadBtn">Read it again</button>' : ''}</div>
@@ -318,6 +322,8 @@ function openBook(id, logging = false, onDone) {
     if (nt && na && (nt !== d.title || na !== d.author)) { d.title = nt; d.author = na; if (!d.coverLocked) { d.cover = ''; d.coverChecked = false; d.olKey = ''; d.subjects = []; } }
     d.year = parseInt($('#fYear', dlg).value, 10) || 0;
     d.added = $('#fAdded', dlg).value || d.added;
+    const sn = $('#fSeries', dlg).value.trim();
+    if (sn) d.series = { name: sn, n: parseFloat($('#fSeriesN', dlg).value) || 0 }; else delete d.series;
   }
   // Close directly on Save rather than relying on the browser's form submission,
   // which some browsers block silently when a hidden field fails their checks.
@@ -549,6 +555,30 @@ function confirmBox(title, body, okLabel, onOk) {
   dlg.returnValue = ''; dlg.showModal();
 }
 
+// ---------- series ----------
+const SHELF_MARK = { finished: 'Read', reading: 'Reading', want: 'Want to read', dnf: 'Set aside' };
+function seriesRow(s) {
+  const nx = s.next;
+  const nextText = !nx ? 'All read' : nx.book?.shelf === 'reading' ? `Reading: <i>${esc(nx.title)}</i>` : `Next: <i>${esc(nx.title)}</i>${nx.book ? ' (on your Want to read)' : ''}`;
+  return `<div class="series">
+    <div class="series-head"><h3>${esc(s.name)}</h3><span class="note">${esc(s.author)} · ${s.read} of ${s.items.length} read</span><span class="series-next">${nextText}</span></div>
+    ${s.note ? `<p class="note series-note">${esc(s.note)}</p>` : ''}
+    <ol class="series-strip">${s.items.map((it, i) => `<li class="sb ${it.book ? 'has ' + it.book.shelf : 'missing'} ${it === nx ? 'is-next' : ''}">
+      <span class="sn">${it.n % 1 ? it.n : it.n}</span>
+      ${it.book ? `<button type="button" class="book" data-sbook="${esc(it.book.id)}" aria-label="${esc(it.title)}"><div class="cover">${coverHTML(it.book, .55)}</div></button>`
+                : `<div class="book"><div class="cover">${designedCover(it.title, it.author, .55)}</div></div>`}
+      <span class="st-t">${esc(it.title)}</span>
+      ${it.book ? `<span class="st">${SHELF_MARK[it.book.shelf] || ''}</span>` : `<button type="button" class="link" data-sadd="${esc(s.id)}:${i}">+ Want to read</button>`}
+    </li>`).join('')}</ol></div>`;
+}
+function seriesLine(b) {
+  const hit = seriesOf(b, store.all());
+  if (!hit) return '';
+  const { series: s, item } = hit;
+  const nx = s.next && s.next !== item ? s.next : null;
+  return `<p class="series-line">Book ${item.n} of ${s.items.length} in <a href="#discover">${esc(s.name)}</a>${nx ? ` · next: <i>${esc(nx.title)}</i>` : ''}</p>`;
+}
+
 // ---------- discover ----------
 const recState = (() => { try { return JSON.parse(localStorage.getItem('readingroom.recs')) || {}; } catch { return {}; } })();
 const saveRecs = () => { try { localStorage.setItem('readingroom.recs', JSON.stringify({ claude: recState.claude, auto: recState.auto, mood: recState.mood })); } catch { /* ignore */ } };
@@ -564,7 +594,14 @@ function recCard(r, src, i) {
 function renderDiscover() {
   const el = $('#view-discover');
   const n = store.all().length;
-  el.innerHTML = `<div class="disc-head">
+  const series = seriesList(store.all());
+  const active = series.filter(s => !s.done), done = series.filter(s => s.done);
+  el.innerHTML = `${series.length ? `<section class="series-wrap"><h2 class="series-title">Your series</h2>
+      <p class="note">${active.length ? `What comes next in the series on your shelves, and the books you don't have yet.` : 'Every series on your shelves is finished.'}</p>
+      ${active.map(seriesRow).join('')}
+      ${done.length ? `<details class="series-done"><summary class="link">${done.length} finished ${done.length === 1 ? 'series' : 'series'}: ${esc(done.map(s => s.name).join(', '))}</summary>${done.map(seriesRow).join('')}</details>` : ''}
+    </section>` : ''}
+    <div class="disc-head">
       <div><h2>Ask Claude</h2><p>Claude reads your ratings, reviews and favourite authors, then suggests books with a reason for each. It's free: you use your own claude.ai account.</p>
         <ol class="steps">
           <li>Optional: what are you in the mood for?<input class="mood" id="mood" value="${esc(recState.mood || '')}" placeholder="e.g. something short, set in a city, a bit unsettling"></li>
@@ -603,6 +640,15 @@ function renderDiscover() {
     if (!recState.auto?.length) $('#autoRecs').innerHTML = '<p class="note">Nothing yet. Rate a few finished books 4 stars or more, or heart an author.</p>';
   };
   el.onclick = e => {
+    const sa = e.target.closest('[data-sadd]');
+    if (sa) {
+      const [sid, n] = sa.dataset.sadd.split(':');
+      const it = seriesList(store.all()).find(s => s.id === sid)?.items[+n];
+      if (it && !it.book) { addFromResult({ title: it.title, author: it.author }, 'want'); renderDiscover(); }
+      return;
+    }
+    const sb = e.target.closest('[data-sbook]');
+    if (sb) { openBook(sb.dataset.sbook, false, () => renderDiscover()); return; }
     const add = e.target.dataset.add, skip = e.target.dataset.skip;
     if (!add && !skip) return;
     const [src, i] = (add || skip).split(':');

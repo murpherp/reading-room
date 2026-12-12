@@ -305,3 +305,31 @@ body.locked .view,body.locked .tabs,body.locked .mast-actions{display:none!impor
 .qr-dlg .dlg-head .note{font-size:15px}
 .qr-dlg .dlg-foot .left .link:disabled{opacity:.4;cursor:default}
 @media (max-width:600px){.qr .rate .stars{font-size:38px;letter-spacing:2px}.qr h3{font-size:23px}}
+
+/* series */
+.series-wrap{padding-top:26px}
+.series-title{margin:0 0 4px;font-size:36px;line-height:1.05;letter-spacing:-.02em;font-weight:400}
+.series{border-top:1px solid var(--rule);padding:16px 0 6px;margin-top:14px}
+.series-head{display:flex;align-items:baseline;gap:6px 14px;flex-wrap:wrap}
+.series-head h3{margin:0;font-size:24px;font-weight:400;line-height:1.1}
+.series-next{margin-left:auto;font-size:16px}
+.series-next i{color:var(--ox)}
+.series-note{font-size:14px;margin-top:2px}
+.series-strip{list-style:none;margin:6px 0 0;padding:10px 4px 10px 8px;display:grid;grid-auto-flow:column;grid-auto-columns:92px;gap:14px;overflow-x:auto;scrollbar-width:thin;scrollbar-color:var(--rule) transparent}
+.sb{display:flex;flex-direction:column;gap:3px;font-size:13px;line-height:1.2;position:relative}
+.sb .sn{position:absolute;top:-7px;left:-5px;z-index:3;min-width:22px;height:22px;padding:0 4px;display:grid;place-items:center;background:var(--panel);border:1px solid var(--rule);font-size:12px;border-radius:11px}
+.sb.finished .sn{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.sb.is-next .sn{background:var(--oxbg);color:#f3eee4;border-color:var(--oxbg)}
+.sb .book{width:100%;cursor:pointer}
+.sb.missing .book{cursor:default;opacity:.5;filter:grayscale(.6)}
+.sb.missing.is-next .book{opacity:.8;filter:none}
+.sb.is-next .cover{outline:2px solid var(--ox);outline-offset:2px}
+.st-t{font-weight:700;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;margin-top:6px}
+.st{color:var(--mute);font-style:italic}
+.sb.reading .st{color:var(--green)}
+.sb .link{font-size:13px;min-height:28px;text-align:left}
+.series-done{margin-top:18px}
+.series-done summary{cursor:pointer}
+.series-line{margin:-6px 0 14px;font-size:16px;color:var(--mute)}
+.series-line a{color:var(--ink)}
+@media (max-width:600px){.series-next{margin-left:0;flex-basis:100%}.series-strip{grid-auto-columns:80px}}
