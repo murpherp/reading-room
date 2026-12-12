@@ -18,7 +18,7 @@ const SHELF_NAME = Object.fromEntries(SHELVES.map(s => [s.id, s.name]));
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const HEART = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.5s-7.5-4.6-9.3-9.2C1.4 8 3.4 4.5 7 4.5c2.1 0 3.6 1.2 5 3 1.4-1.8 2.9-3 5-3 3.6 0 5.6 3.5 4.3 6.8-1.8 4.6-9.3 9.2-9.3 9.2z"/></svg>';
 
-const ui = { view: 'shelves', q: '', finSort: 'recent', expanded: new Set(), dragging: false, pending: false, sortables: [], year: new Date().getFullYear() };
+const ui = { owned: false, view: 'shelves', q: '', finSort: 'recent', expanded: new Set(), dragging: false, pending: false, sortables: [], year: new Date().getFullYear() };
 
 // ---------- helpers ----------
 const fmtDate = s => { const m = String(s || '').match(/^(\d{4})-(\d\d)-(\d\d)/); return m ? `${+m[3]} ${MONTHS[+m[2] - 1]} ${m[1]}` : ''; };
@@ -119,18 +119,21 @@ function renderShelves() {
       <div class="acts"><button class="btn primary" data-act="import">Import my books</button><button class="btn" data-act="add">Add a book</button><button class="btn quiet" data-act="sample">Try a sample shelf</button></div></div>`;
   }
   if (hasSample) html += `<p class="note" style="padding-top:18px">Some of these are sample books. <button class="link" data-act="clearSample">Remove sample books</button></p>`;
+  const ownedN = store.all().filter(b => b.owned).length;
+  if (ownedN) html += `<div class="board-tools"><button type="button" class="link" data-act="owned" aria-pressed="${ui.owned}">${ui.owned ? `Showing the ${ownedN} books you own · Show all` : `Only books I own (${ownedN})`}</button></div>`;
   html += '<div class="board" id="board">';
   for (const s of SHELVES) {
     const list = sorted(s.id);
-    const shown = list.filter(b => matches(b, ui.q));
-    const count = ui.q ? `${shown.length} of ${list.length}` : `${list.length} ${list.length === 1 ? 'book' : 'books'}`;
+    const vis = b => matches(b, ui.q) && (!ui.owned || b.owned);
+    const shown = list.filter(vis);
+    const count = ui.q || ui.owned ? `${shown.length} of ${list.length}` : `${list.length} ${list.length === 1 ? 'book' : 'books'}`;
     html += `<section class="shelf ${s.id}" aria-labelledby="h-${s.id}">
       <div class="shelf-head"><h2 id="h-${s.id}">${s.name}</h2><span class="count">${count}</span>
         <div class="tools">
           ${s.id === 'finished' && list.some(b => !b.rating) ? `<button type="button" class="link" data-act="quickrate">Rate ${list.filter(b => !b.rating).length} unrated</button>` : ''}
           ${s.id === 'finished' && list.length > 1 ? `<label><span class="sr">Sort finished books</span><select id="finSort">${[['recent', 'Most recent'], ['rating', 'Highest rated'], ['title', 'Title'], ['author', 'Author']].map(([v, l]) => `<option value="${v}" ${ui.finSort === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>` : ''}
         </div></div>
-       <div class="row ${list.length ? '' : 'is-empty'}" data-shelf="${s.id}" data-empty="${esc(s.empty)}">${list.map(b => bookCard(b).replace('<article', matches(b, ui.q) ? '<article' : '<article hidden')).join('')}</div>
+       <div class="row ${list.length ? '' : 'is-empty'}" data-shelf="${s.id}" data-empty="${esc(s.empty)}">${list.map(b => bookCard(b).replace('<article', vis(b) ? '<article' : '<article hidden')).join('')}</div>
     </section>`;
   }
   html += '</div>';
@@ -217,6 +220,7 @@ function openBook(id, logging = false, onDone) {
         <div class="fields">
           <label class="f"><span>Shelf</span><select id="fShelf">${SHELVES.map(s => `<option value="${s.id}" ${s.id === d.shelf ? 'selected' : ''}>${s.name}</option>`).join('')}</select></label>
           <label class="f"><span>Format</span><select id="fFormat">${[['', 'Not set'], ['paper', 'Paper'], ['ebook', 'Ebook'], ['audio', 'Audiobook']].map(([v, l]) => `<option value="${v}" ${d.format === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+          <label class="f wide check"><input type="checkbox" id="fOwned" ${d.owned ? 'checked' : ''}><span>I own a copy</span></label>
           <label class="f wide check" data-on="reading finished dnf"><input type="checkbox" id="fNoDates" ${d.noDates ? 'checked' : ''}><span>Don't record dates for this book</span></label>
           <label class="f dates" data-on="reading finished dnf"><span>Started</span><input type="date" id="fStarted" value="${esc(d.started)}"></label>
           <label class="f dates" data-on="finished dnf"><span id="finLabel">${d.shelf === 'dnf' ? 'Stopped on' : 'Finished'}</span><input type="date" id="fFinished" value="${esc(d.finished)}"></label>
@@ -309,6 +313,7 @@ function openBook(id, logging = false, onDone) {
   });
   function collect() {
     d.format = $('#fFormat', dlg).value;
+    if ($('#fOwned', dlg).checked) d.owned = true; else delete d.owned;
     if (d.noDates) { d.started = ''; d.finished = ''; }
     else {
       d.started = $('#fStarted', dlg).value;
@@ -403,14 +408,33 @@ function openAdd() {
   dlg.innerHTML = `<div class="dlg-head"><h2>Add a book</h2><button class="x" type="button" aria-label="Close">×</button></div>
     <div class="dlg-body">
       <form class="bigsearch" id="addForm"><label class="sr" for="addQ">Title, author or ISBN</label><input id="addQ" type="search" placeholder="Title, author or ISBN" autocomplete="off"><button class="btn primary">Search</button></form>
-      <p class="status" id="addStatus">Covers come from Open Library. If a book has none, it gets a designed cover.</p>
+      <div class="scan-row"><button type="button" class="btn quiet" id="scanBtn"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M3 5v14M6 5v14M9 5v14M13 5v14M15 5v14M18 5v14M21 5v14" stroke="currentColor" stroke-width="1.6"/></svg>Scan a barcode</button><span class="note">On a phone, point the camera at the barcode on the back of a book.</span></div>
+      <div class="scan" id="scan" hidden><div class="scan-view"><video id="scanVideo" playsinline muted></video><div class="scan-aim" aria-hidden="true"></div></div><p class="note" id="scanMsg">Starting the camera…</p><button type="button" class="btn small" id="scanStop">Stop</button></div>
+      <p class="status" id="addStatus">Covers come from Apple Books and Open Library. If a book has none, it gets a designed cover.</p>
       <ul class="results" id="addResults"></ul>
       <details style="margin-top:18px"><summary class="link" style="display:inline">Can't find it? Add it by hand</summary>
         <form id="manual" class="fields" style="margin-top:12px"><label class="f"><span>Title</span><input id="mTitle" required></label><label class="f"><span>Author</span><input id="mAuthor" required></label>
         <div class="f wide"><button class="btn">Add to Want to read</button></div></form></details>
     </div>`;
   $('.x', dlg).onclick = () => dlg.close();
-  let ctrl, results = [];
+  let ctrl, results = [], scanned = false, scanner = null;
+  const stopScan = () => { scanner?.stop(); scanner = null; $('#scan', dlg).hidden = true; };
+  dlg.addEventListener('close', stopScan, { once: true });
+  $('#scanStop', dlg).onclick = stopScan;
+  $('#scanBtn', dlg).onclick = async () => {
+    $('#scan', dlg).hidden = false;
+    try {
+      scanner = await startScanner($('#scanVideo', dlg), isbn => {
+        stopScan();
+        scanned = true;
+        $('#addQ', dlg).value = isbn;
+        $('#addStatus', dlg).textContent = `Found ISBN ${isbn}. Looking it up…`;
+        run();
+      }, msg => { $('#scanMsg', dlg).textContent = msg; });
+    } catch (err) {
+      $('#scanMsg', dlg).textContent = err.name === 'NotAllowedError' ? 'Camera access was blocked. Allow the camera for this site in your browser settings, or type the ISBN printed under the barcode.' : 'No camera available here. Type the ISBN printed under the barcode instead.';
+    }
+  };
   const have = () => new Set(store.all().map(b => bookKey(b.title, b.author)));
   const run = async () => {
     const q = $('#addQ', dlg).value.trim(); if (q.length < 2) return;
@@ -427,12 +451,14 @@ function openAdd() {
     } catch (e) { if (e.name !== 'AbortError') $('#addStatus', dlg).textContent = 'Could not reach Open Library. Check your connection and try again.'; }
   };
   let t;
-  $('#addQ', dlg).oninput = () => { clearTimeout(t); t = setTimeout(run, 400); };
+  $('#addQ', dlg).oninput = () => { scanned = false; clearTimeout(t); t = setTimeout(run, 400); };
   $('#addForm', dlg).onsubmit = e => { e.preventDefault(); clearTimeout(t); run(); };
   $('#addResults', dlg).onclick = e => {
     const btn = e.target.closest('button[data-i]'); if (!btn) return;
     const r = results[+btn.dataset.i], to = btn.dataset.to;
     const b = addFromResult(r, to);
+    // A book you just scanned is in your hands: mark it as one you own.
+    if (scanned) { store.put({ ...store.get(b.id), owned: true, format: store.get(b.id).format || 'paper' }); }
     btn.closest('.acts').innerHTML = `<span class="note">Added to ${SHELF_NAME[to]}</span>`;
     if (to === 'finished') { dlg.close(); setTimeout(() => openBook(b.id, true), 80); }
   };
@@ -452,6 +478,57 @@ function addFromResult(r, to = 'want') {
   toast(`Added ${b.title} to ${SHELF_NAME[to]}`);
   queueEnrich();
   return b;
+}
+
+// ---------- barcode scanner ----------
+// Uses the browser's own barcode reader where there is one (Chrome, Android) and the
+// open-source ZXing reader elsewhere (Safari on iPhone). Calls onIsbn once with a valid ISBN-13.
+const isIsbn = s => /^97[89]\d{10}$/.test(s) && [...s].reduce((t, d, i) => t + +d * (i % 2 ? 3 : 1), 0) % 10 === 0;
+let zxingLoad;
+const loadZXing = () => zxingLoad ||= new Promise((res, rej) => {
+  const s = document.createElement('script');
+  s.src = 'https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js';
+  s.onload = () => res(window.ZXing); s.onerror = () => { zxingLoad = null; rej(new Error('reader')); };
+  document.head.append(s);
+});
+async function startScanner(video, onIsbn, onMsg) {
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+  video.srcObject = stream;
+  await video.play();
+  let decode;
+  const native = 'BarcodeDetector' in window && (await window.BarcodeDetector.getSupportedFormats?.().catch(() => []) || []).includes('ean_13');
+  if (native) {
+    const det = new window.BarcodeDetector({ formats: ['ean_13'] });
+    decode = async () => (await det.detect(video)).map(r => r.rawValue);
+  } else {
+    const Z = await loadZXing();
+    const reader = new Z.MultiFormatReader();
+    reader.setHints(new Map([[Z.DecodeHintType.POSSIBLE_FORMATS, [Z.BarcodeFormat.EAN_13]], [Z.DecodeHintType.TRY_HARDER, true]]));
+    const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d', { willReadFrequently: true });
+    decode = async () => {
+      const w = video.videoWidth, h = video.videoHeight; if (!w) return [];
+      // Read the middle band of the picture, where the aiming guide is.
+      const bh = Math.round(h * .5);
+      canvas.width = w; canvas.height = bh;
+      ctx.drawImage(video, 0, (h - bh) / 2, w, bh, 0, 0, w, bh);
+      try { return [reader.decode(new Z.BinaryBitmap(new Z.HybridBinarizer(new Z.HTMLCanvasElementLuminanceSource(canvas)))).getText()]; }
+      catch { return []; }
+    };
+  }
+  onMsg('Hold the barcode inside the frame.');
+  let on = true, seen = '', count = 0;
+  const loop = async () => {
+    if (!on) return;
+    for (const code of await decode().catch(() => [])) {
+      if (!isIsbn(code)) { if (/^\d{12,13}$/.test(code)) onMsg("That barcode isn't a book's ISBN. Look for the one starting 978 or 979."); continue; }
+      // Two matching reads in a row, so a half-seen barcode can't give the wrong book.
+      count = code === seen ? count + 1 : 1; seen = code;
+      if (count >= 2) { on = false; onIsbn(code); return; }
+    }
+    setTimeout(loop, 120);
+  };
+  loop();
+  return { stop() { on = false; stream.getTracks().forEach(t => t.stop()); video.srcObject = null; } };
 }
 
 // ---------- background cover / details lookup ----------
@@ -755,6 +832,7 @@ function act(a) {
   if (a === 'import') openImport();
   if (a === 'add') openAdd();
   if (a === 'quickrate') openQuickRate();
+  if (a === 'owned') { ui.owned = !ui.owned; renderShelves(); }
   if (a === 'export') exportBackup();
   if (a === 'restore') pickFile('json');
   if (a === 'sample') {
