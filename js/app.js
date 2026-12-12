@@ -711,6 +711,7 @@ function recCard(r, src, i) {
 function renderDiscover() {
   const el = $('#view-discover');
   const n = store.all().length;
+  const live = store.syncEnabled() && !!store.currentUser();
   const series = seriesList(store.all());
   const active = series.filter(s => !s.done), done = series.filter(s => s.done);
   el.innerHTML = `${quoteOfDay()}${series.length ? `<section class="series-wrap"><h2 class="series-title">Your series</h2>
@@ -719,15 +720,19 @@ function renderDiscover() {
       ${done.length ? `<details class="series-done"><summary class="link">${done.length} finished ${done.length === 1 ? 'series' : 'series'}: ${esc(done.map(s => s.name).join(', '))}</summary>${done.map(seriesRow).join('')}</details>` : ''}
     </section>` : ''}
     <div class="disc-head">
-      <div><h2>Ask Claude</h2><p>Claude reads your ratings, reviews and favourite authors, then suggests books with a reason for each. It's free: you use your own claude.ai account.</p>
+      <div><h2>Ask Claude</h2><p>Claude reads your ratings, reviews and favourite authors, then suggests books with a reason for each.</p>
+        <label class="mood-label" for="mood">Optional: what are you in the mood for?</label>
+        <input class="mood" id="mood" value="${esc(recState.mood || '')}" placeholder="e.g. something short, set in a city, a bit unsettling">
+        ${live ? `<div class="row-acts" style="margin-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><button class="btn primary" id="askNow" ${n ? '' : 'disabled'}>Ask Claude</button><span class="note" id="askMsg"></span></div>` : ''}
+      </div>
+      <details class="manual" ${live ? '' : 'open'}><summary class="link">${live ? 'Or ask on claude.ai instead (free, copy and paste)' : 'Ask on claude.ai (free, copy and paste)'}</summary>
         <ol class="steps">
-          <li>Optional: what are you in the mood for?<input class="mood" id="mood" value="${esc(recState.mood || '')}" placeholder="e.g. something short, set in a city, a bit unsettling"></li>
-          <li>Copy your request, then paste it into a new chat on claude.ai.<div class="row-acts"><button class="btn primary" id="copyReq" ${n ? '' : 'disabled'}>Copy my request</button><a class="btn quiet" href="https://claude.ai/new" target="_blank" rel="noopener">Open claude.ai</a></div>
+          <li>Copy your request, then paste it into a new chat on claude.ai.<div class="row-acts"><button class="btn ${live ? 'quiet' : 'primary'}" id="copyReq" ${n ? '' : 'disabled'}>Copy my request</button><a class="btn quiet" href="https://claude.ai/new" target="_blank" rel="noopener">Open claude.ai</a></div>
             <details style="margin-top:8px"><summary class="link" style="display:inline">See the request</summary><textarea class="paste" id="reqText" readonly style="margin-top:8px"></textarea></details></li>
-          <li>Paste Claude's reply into the reply box.</li>
-        </ol></div>
-      <div><label for="reply" class="sr">Claude's reply</label><textarea class="paste" id="reply" placeholder="Paste Claude's reply here. Each line looks like: Title | Author | Why"></textarea>
-        <div class="row-acts" style="margin-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><button class="btn ox" id="findBtn">Find these books</button><span class="note" id="findMsg"></span></div></div>
+          <li>Paste Claude's reply here.<label for="reply" class="sr">Claude's reply</label><textarea class="paste" id="reply" placeholder="Each line looks like: Title | Author | Why"></textarea>
+            <div class="row-acts" style="margin-top:10px;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><button class="btn ox" id="findBtn">Find these books</button><span class="note" id="findMsg"></span></div></li>
+        </ol>
+      </details>
     </div>
     ${recState.claude?.length ? `<h3 class="sub">From Claude<button class="link" id="clearClaude">Clear</button></h3><div class="recs" id="claudeRecs">${recState.claude.map((r, i) => recCard(r, 'claude', i)).join('')}</div>` : ''}
     <h3 class="sub">From your shelves<button class="link" id="refreshAuto">${recState.auto ? 'Refresh' : 'Find suggestions'}</button></h3>
@@ -735,6 +740,18 @@ function renderDiscover() {
     <div class="recs" id="autoRecs">${(recState.auto || []).map((r, i) => recCard(r, 'auto', i)).join('')}</div>`;
 
   $('#mood').oninput = e => { recState.mood = e.target.value; saveRecs(); };
+  $('#askNow')?.addEventListener('click', async e => {
+    const btn = e.target, msg = $('#askMsg');
+    btn.disabled = true; btn.textContent = 'Asking Claude…';
+    msg.textContent = 'This usually takes 20 to 60 seconds.';
+    try {
+      const list = parseReply(await store.askClaude(claudePrompt(recState.mood)));
+      if (!list.length) throw new Error("Claude's answer wasn't in the expected format. Please try again.");
+      msg.textContent = `Looking up ${list.length} books…`;
+      recState.claude = (await resolve(list)).filter(r => !r.owned); saveRecs(); renderDiscover();
+      $('#claudeRecs')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch (err) { btn.disabled = false; btn.textContent = 'Ask Claude'; msg.textContent = err.message; }
+  });
   $('#copyReq').onclick = async e => {
     const text = claudePrompt(recState.mood);
     $('#reqText').value = text;

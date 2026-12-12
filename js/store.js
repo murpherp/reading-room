@@ -212,3 +212,17 @@ export async function signOut() {
   ['readingroom.v1', 'readingroom.pending', 'readingroom.linked', 'readingroom.recs'].forEach(k => { try { localStorage.removeItem(k); } catch { /* ignore */ } });
   subs.forEach(fn => fn());
 }
+
+// Asks Claude for recommendations through the Supabase function (the API key stays on the server).
+export async function askClaude(prompt) {
+  if (!sb || !user) throw new Error('Sign in to ask Claude from here.');
+  const { data, error } = await sb.functions.invoke('recommend', { body: { prompt } });
+  if (error) {
+    let msg = '';
+    try { msg = (await error.context.json()).error; } catch { /* not JSON */ }
+    if (!msg && error.name === 'FunctionsFetchError') msg = "Couldn't reach the server. Check your connection.";
+    if (!msg && error.context?.status === 404) msg = 'Ask Claude is not set up on the server yet.';
+    throw new Error(msg || 'Something went wrong. Please try again.');
+  }
+  return data.text;
+}

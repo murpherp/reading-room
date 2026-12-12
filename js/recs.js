@@ -111,7 +111,8 @@ export function claudePrompt(mood) {
     fin.length ? `Books I finished, with my rating out of 5:\n${fin.map(line).join('\n')}` : '',
     dnf.length ? `Books I gave up on (avoid things like these):\n${dnf.map(line).join('\n')}` : '',
     cur.length ? `Currently reading:\n${cur.map(b => `- ${b.title} by ${b.author}`).join('\n')}` : '',
-    want.length ? `Already on my want-to-read list (do not suggest these):\n${want.slice(0, 80).map(b => `- ${b.title} by ${b.author}`).join('\n')}` : '',
+    want.length ? `Already on my want-to-read list (do not suggest these):\n${want.map(b => `- ${b.title} by ${b.author}`).join('\n')}` : '',
+    books.length > fin.length + dnf.length + cur.length + want.length ? `Other books I have already read (do not suggest these):\n${books.filter(b => b.shelf === 'finished' && !fin.includes(b)).map(b => `- ${b.title} by ${b.author}`).join('\n')}` : '',
     'Reply with exactly 10 lines and nothing else, one book per line, in this format:\nTitle | Author | One sentence on why I would like it, referring to books I loved',
   ];
   return parts.filter(Boolean).join('\n\n');
