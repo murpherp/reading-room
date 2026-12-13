@@ -734,10 +734,10 @@ function renderDiscover() {
         </ol>
       </details>
     </div>
-    ${recState.claude?.length ? `<h3 class="sub">From Claude<button class="link" id="clearClaude">Clear</button></h3><div class="recs" id="claudeRecs">${recState.claude.map((r, i) => recCard(r, 'claude', i)).join('')}</div>` : ''}
+    ${recState.claude?.length ? `<h3 class="sub">From Claude<button class="link" id="clearClaude">Clear</button></h3><div class="recs" id="claudeRecs">${recState.claude.map((r, i) => r.skipped ? '' : recCard(r, 'claude', i)).join('')}</div>` : ''}
     <h3 class="sub">From your shelves<button class="link" id="refreshAuto">${recState.auto ? 'Refresh' : 'Find suggestions'}</button></h3>
     <p class="note">Rough, automatic matches from Open Library, based on authors you love and subjects of books you rated 4 stars or more. Claude gives far better picks.</p>
-    <div class="recs" id="autoRecs">${(recState.auto || []).map((r, i) => recCard(r, 'auto', i)).join('')}</div>`;
+    <div class="recs" id="autoRecs">${(recState.auto || []).map((r, i) => r.skipped ? '' : recCard(r, 'auto', i)).join('')}</div>`;
 
   $('#mood').oninput = e => { recState.mood = e.target.value; saveRecs(); };
   $('#askNow')?.addEventListener('click', async e => {
@@ -778,7 +778,12 @@ function renderDiscover() {
     if (sa) {
       const [sid, n] = sa.dataset.sadd.split(':');
       const it = seriesList(store.all()).find(s => s.id === sid)?.items[+n];
-      if (it && !it.book) { addFromResult({ title: it.title, author: it.author }, 'want'); renderDiscover(); }
+      if (it && !it.book) {
+        addFromResult({ title: it.title, author: it.author }, 'want');
+        // Redraw only this series row, so other covers don't flash.
+        const row = sa.closest('.series'), fresh = seriesList(store.all()).find(s => s.id === sid);
+        if (row && fresh) row.outerHTML = seriesRow(fresh); else renderDiscover();
+      }
       return;
     }
     const sb = e.target.closest('[data-sbook]');
@@ -787,9 +792,17 @@ function renderDiscover() {
     if (!add && !skip) return;
     const [src, i] = (add || skip).split(':');
     const r = recState[src][+i];
-    if (add) { addFromResult(r, 'want'); r.added = true; }
-    else { store.setSettings({ dismissed: [...store.settings().dismissed, bookKey(r.title, r.author)] }); recState[src].splice(+i, 1); }
-    saveRecs(); renderDiscover();
+    // Update just this card, so the other covers don't redraw and flash.
+    const card = e.target.closest('.rec');
+    if (add) {
+      addFromResult(r, 'want'); r.added = true;
+      card.classList.add('added');
+      card.querySelector('.acts').innerHTML = '<span class="note">Added</span>';
+    } else {
+      store.setSettings({ dismissed: [...store.settings().dismissed, bookKey(r.title, r.author)] });
+      r.skipped = true; card.remove();
+    }
+    saveRecs();
   };
 }
 
