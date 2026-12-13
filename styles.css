@@ -389,3 +389,29 @@ body.locked .view,body.locked .tabs,body.locked .mast-actions{display:none!impor
 .map-books{margin-top:16px}
 .map-books h4{font-size:19px;font-weight:400;margin:0 0 10px;display:flex;gap:14px;align-items:baseline}
 @media (max-width:760px){.map-grid{grid-template-columns:1fr;gap:14px}}
+
+/* rereads */
+.book .meta .reads-n{font-style:italic}
+.reads{list-style:none;margin:6px 0 10px;padding:0}
+.reads li{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;padding:8px 0;border-bottom:1px solid var(--rule)}
+.reads .rn{min-width:5.5em}
+.reads input[type=date]{min-height:40px;border:1px solid var(--rule);background:var(--panel);padding:0 8px;font:inherit;font-size:15px;border-radius:0}
+.reads .to{color:var(--mute)}
+.reads .link{margin-left:auto}
+.reads-now{margin:6px 0 10px}
+.reads-acts{display:flex;gap:8px;flex-wrap:wrap}
+
+/* fill in dates */
+.qd .book{width:min(150px,40vw)}
+.qd-year{display:inline-flex;align-items:center;gap:10px;margin:2px 0 12px}
+.qd-year select{min-height:44px;font:inherit;font-size:17px;padding:0 10px;border:1px solid var(--rule);background:var(--panel);border-radius:0}
+.qd-months{display:grid;grid-template-columns:repeat(6,1fr);gap:6px;max-width:420px;margin:0 auto}
+.qd-months button{min-height:44px;border:1px solid var(--rule);background:var(--panel);font:inherit;font-size:16px;color:inherit;cursor:pointer;border-radius:0}
+.qd-months button:hover:not(:disabled){border-color:currentColor}
+.qd-months button[aria-pressed=true]{background:var(--ox);border-color:var(--ox);color:#fff}
+.qd-months button:disabled,.qd-row .link:disabled{opacity:.4;cursor:default}
+.qd-row{margin:10px 0 4px}
+.qd-times{display:flex;align-items:center;justify-content:center;gap:10px;margin-top:14px;padding-top:12px;border-top:1px solid var(--rule)}
+.qd-times b{min-width:1.5em;font-size:20px;font-weight:400}
+.qd-times .btn{min-width:44px}
+@media (max-width:600px){.qd-months{grid-template-columns:repeat(4,1fr)}.qd .book{width:96px}.qd h3{font-size:21px;margin-top:10px}.qd .by{margin-bottom:8px}.qd .qr-hint{display:none}.qd-times{margin-top:10px;padding-top:8px}}

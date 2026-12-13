@@ -25,6 +25,17 @@ const ui = { owned: false, view: 'shelves', q: '', finSort: 'recent', expanded: 
 // ---------- helpers ----------
 const fmtDate = s => { const m = String(s || '').match(/^(\d{4})-(\d\d)-(\d\d)/); return m ? `${+m[3]} ${MONTHS[+m[2] - 1]} ${m[1]}` : ''; };
 const fmtMonth = s => { const m = String(s || '').match(/^(\d{4})-(\d\d)/); return m ? `${MONTHS[+m[2] - 1]} ${m[1]}` : ''; };
+// A finish date can be exact, month only or year only (from Fill in dates).
+const fmtWhen = (s, approx) => approx === 'year' ? String(s || '').slice(0, 4) : fmtMonth(s);
+// Every completed read of a book: earlier reads, plus the current one if it's on Finished.
+function readsOf(b) {
+  // i counts reads from 0: anything above 0 is a reread.
+  const out = (b.reads || []).map((r, i) => ({ b, i, finished: r.finished || '', approx: r.approx || '' }));
+  if (b.shelf === 'finished') out.push({ b, i: out.length, finished: b.finished || '', approx: b.finishedApprox || '' });
+  return out;
+}
+const timesRead = b => readsOf(b).length;
+const ordinal = n => n + (n % 100 >= 11 && n % 100 <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] || 'th');
 const half = v => (v % 1 ? `${Math.floor(v)}½` : String(v));
 const starsHTML = v => `<span class="stars" style="--v:${v}" aria-label="${v} out of 5 stars">★★★★★</span>`;
 const matches = (b, q) => !q || `${b.title} ${b.author} ${(b.tags || []).join(' ')}`.toLowerCase().includes(q);
@@ -45,9 +56,10 @@ function bookCard(b) {
     // Page progress when the page count is known; otherwise the percentage Apple Books reports.
     const pct = b.pages ? Math.min(100, Math.round((b.progress || 0) / b.pages * 100)) : Math.round((b.pct || 0) * 100);
     const text = b.pages ? `${pct}% · p. ${b.progress || 0} of ${b.pages}` : b.pct ? `${pct}% read` : (b.started ? `Since ${fmtDate(b.started)}` : '');
-    meta = `<div class="prog" aria-hidden="true"><i style="width:${pct}%"></i></div><div class="meta">${text}</div>`;
+    meta = `<div class="prog" aria-hidden="true"><i style="width:${pct}%"></i></div><div class="meta">${text}${b.reads?.length ? `<span class="reads-n">Rereading</span>` : ''}</div>`;
   } else if (b.shelf === 'finished') {
-    meta = `<div class="meta">${b.rating ? starsHTML(b.rating) : ''} ${b.finished ? `<span>${fmtMonth(b.finished)}</span>` : ''}</div>`;
+    const n = timesRead(b);
+    meta = `<div class="meta">${b.rating ? starsHTML(b.rating) : ''} ${b.finished ? `<span>${fmtWhen(b.finished, b.finishedApprox)}</span>` : ''}${n > 1 ? `<span class="reads-n" title="Read ${n} times">Read ${n}×</span>` : ''}</div>`;
   } else if (b.shelf === 'dnf') {
     meta = `<div class="meta">${b.pages && b.progress ? `Stopped at p. ${b.progress}` : (b.finished ? `Set aside ${fmtMonth(b.finished)}` : '')}</div>`;
   }
@@ -133,6 +145,7 @@ function renderShelves() {
       <div class="shelf-head"><h2 id="h-${s.id}">${s.name}</h2><span class="count">${count}</span>
         <div class="tools">
           ${s.id === 'finished' && list.some(b => !b.rating) ? `<button type="button" class="link" data-act="quickrate">Rate ${list.filter(b => !b.rating).length} unrated</button>` : ''}
+          ${s.id === 'finished' && list.some(needsDate) ? `<button type="button" class="link" data-act="quickdates">Add ${list.filter(needsDate).length} missing ${list.filter(needsDate).length === 1 ? 'date' : 'dates'}</button>` : ''}
           ${s.id === 'finished' && list.length > 1 ? `<label><span class="sr">Sort finished books</span><select id="finSort">${[['recent', 'Most recent'], ['rating', 'Highest rated'], ['title', 'Title'], ['author', 'Author']].map(([v, l]) => `<option value="${v}" ${ui.finSort === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>` : ''}
         </div></div>
        <div class="row ${list.length ? '' : 'is-empty'}" data-shelf="${s.id}" data-empty="${esc(s.empty)}">${list.map(b => bookCard(b).replace('<article', vis(b) ? '<article' : '<article hidden')).join('')}</div>
@@ -167,7 +180,8 @@ function applyMove(b, to) {
   const skip = !!b.noDates;
   const t = skip ? '' : store.today();
   if (to === 'reading') {
-    if (from === 'finished') { b.reads = [...(b.reads || []), { started: b.started, finished: b.finished, rating: b.rating, review: b.review }]; b.rating = 0; b.review = ''; b.finished = ''; b.started = t; b.progress = 0; }
+    // Rereading: the finished read moves into the book's history. Rating and review stay on the book.
+    if (from === 'finished') { b.reads = [...(b.reads || []), { started: b.started || '', finished: b.finished || '', ...(b.finishedApprox ? { approx: b.finishedApprox } : {}) }]; delete b.finishedApprox; delete b.dateUnknown; b.finished = ''; b.started = t; b.progress = 0; delete b.pct; }
     else if (!b.started || from === 'want') b.started = b.started || t;
     if (from === 'dnf') b.finished = '';
   }
@@ -225,7 +239,7 @@ function openBook(id, logging = false, onDone) {
           <label class="f wide check"><input type="checkbox" id="fOwned" ${d.owned ? 'checked' : ''}><span>I own a copy</span></label>
           <label class="f wide check" data-on="reading finished dnf"><input type="checkbox" id="fNoDates" ${d.noDates ? 'checked' : ''}><span>Don't record dates for this book</span></label>
           <label class="f dates" data-on="reading finished dnf"><span>Started</span><input type="date" id="fStarted" value="${esc(d.started)}"></label>
-          <label class="f dates" data-on="finished dnf"><span id="finLabel">${d.shelf === 'dnf' ? 'Stopped on' : 'Finished'}</span><input type="date" id="fFinished" value="${esc(d.finished)}"></label>
+          <label class="f dates" data-on="finished dnf"><span id="finLabel">${d.shelf === 'dnf' ? 'Stopped on' : 'Finished'}</span><input type="date" id="fFinished" value="${esc(d.finished)}">${d.finishedApprox ? `<span class="hint">${d.finishedApprox === 'year' ? 'Year only' : 'Month only'}: ${esc(fmtWhen(d.finished, d.finishedApprox))}</span>` : ''}</label>
           <div class="f wide" data-on="reading dnf"><span>Where you are</span><div class="pg">Page <input type="number" inputmode="numeric" min="0" id="fProgress" value="${d.progress || ''}"> of <input type="number" inputmode="numeric" min="0" id="fPages" value="${d.pages || ''}"></div></div>
           <div class="f wide" data-on="finished dnf"><span>Rating</span><div id="rateBox">${rateHTML(d.rating)}</div></div>
           <label class="f wide" data-on="finished dnf"><span>Review</span><textarea id="fReview" maxlength="1200" placeholder="A few sentences: what stayed with you?">${esc(d.review)}</textarea></label>
@@ -236,7 +250,7 @@ function openBook(id, logging = false, onDone) {
         <h4 class="section-label">Quotes</h4>
         <ul class="quotes" id="quotes"></ul>
         <div class="qadd"><input id="qText" placeholder="A line worth keeping" aria-label="Quote"><input id="qPage" type="number" inputmode="numeric" placeholder="Page" aria-label="Page"><button type="button" class="btn small quiet" id="qAdd">Add quote</button></div>
-        ${d.reads?.length ? `<h4 class="section-label">Earlier reads</h4><ul class="history">${d.reads.map(r => `<li>${r.finished ? fmtDate(r.finished) : 'Undated'}${r.rating ? `, ${half(r.rating)} stars` : ''}${r.review ? `: ${esc(r.review.slice(0, 120))}` : ''}</li>`).join('')}</ul>` : ''}
+        <div id="readsBox" data-on="reading finished dnf want"></div>
         <details style="margin-top:20px"><summary class="link" style="display:inline">Edit title, author and details</summary>
           <div class="fields" style="margin-top:12px">
             <label class="f"><span>Title</span><input id="fTitle" value="${esc(d.title)}"></label>
@@ -247,7 +261,7 @@ function openBook(id, logging = false, onDone) {
             <label class="f"><span>Number in series</span><input id="fSeriesN" type="number" min="0" step="0.5" value="${d.series?.n || ''}"></label>
           </div></details>
       </div></div></div>
-    <div class="dlg-foot"><div class="left"><button type="button" class="link danger" id="delBtn">Remove book</button>${d.shelf === 'finished' ? '<button type="button" class="link" id="rereadBtn">Read it again</button>' : ''}</div>
+    <div class="dlg-foot"><div class="left"><button type="button" class="link danger" id="delBtn">Remove book</button></div>
       <button class="btn quiet" value="cancel">Cancel</button><button class="btn primary" value="save" id="saveBtn">Save</button></div>
   </form>`;
 
@@ -271,7 +285,37 @@ function openBook(id, logging = false, onDone) {
     $('#quotes', dlg).innerHTML = (shown.map((q, i) => `<li><span>“${esc(q.text)}”${q.note ? `<em class="qnote">${esc(q.note)}</em>` : ''}</span>${q.page ? `<small>p. ${esc(q.page)}</small>` : q.from === 'apple' ? '<small class="qsrc">Apple Books</small>' : ''}<button type="button" class="link" data-rmq="${i}" aria-label="Remove quote">Remove</button></li>`).join('') || '<li style="border:0;padding:0;color:var(--mute)">None yet.</li>')
       + (qs.length > 5 && !allQuotes ? `<li class="qmore"><button type="button" class="link" id="qMore">Show all ${qs.length} quotes</button></li>` : '');
   };
-  sync(); drawQuotes();
+  // Earlier reads: each has its own dates, or none ("date unknown").
+  d.reads = d.reads || [];
+  const drawReads = () => {
+    const box = $('#readsBox', dlg);
+    const n = d.reads.length + (d.shelf === 'finished' ? 1 : 0);
+    if (!d.reads.length && d.shelf !== 'finished') { box.innerHTML = ''; return; }
+    box.innerHTML = `<h4 class="section-label">${n > 1 ? `Read ${n} times` : 'Times read'}</h4>
+      ${d.reads.length ? `<ul class="reads">${d.reads.map((r, i) => `<li>
+        <span class="rn">${ordinal(i + 1)} read</span>
+        <label><span class="sr">Started</span><input type="date" data-ri="${i}" data-k="started" value="${esc(r.started || '')}" aria-label="${ordinal(i + 1)} read started"></label>
+        <span class="to">to</span>
+        <label><span class="sr">Finished</span><input type="date" data-ri="${i}" data-k="finished" value="${esc(r.finished || '')}" aria-label="${ordinal(i + 1)} read finished"></label>
+        ${!r.started && !r.finished ? '<span class="note">Date unknown</span>' : r.approx ? `<span class="note">${esc(fmtWhen(r.finished, r.approx))}</span>` : ''}
+        <button type="button" class="link" data-rmr="${i}">Remove</button></li>`).join('')}</ul>` : ''}
+      ${d.shelf === 'finished' ? `<p class="note reads-now">${d.reads.length ? `Your latest read uses the dates above. ` : ''}Read it before? Add each earlier read; leave the dates empty if you don't remember them.</p>` : ''}
+      <div class="reads-acts">${d.shelf === 'finished' ? '<button type="button" class="btn small" id="rereadBtn">Read it again</button>' : ''}<button type="button" class="btn small quiet" id="addRead">Add an earlier read</button></div>`;
+  };
+  $('#readsBox', dlg).addEventListener('click', e => {
+    if (e.target.id === 'addRead') { d.reads.push({ started: '', finished: '' }); drawReads(); return; }
+    if (e.target.id === 'rereadBtn') {
+      const snap = store.snapshot(); collect(); applyMove(d, 'reading'); store.put(d); dlg.returnValue = ''; dlg.close();
+      toast(`Started rereading ${d.title}. It's on Reading now.`, () => store.restore(snap));
+      return;
+    }
+    const i = e.target.dataset.rmr; if (i !== undefined) { d.reads.splice(+i, 1); drawReads(); }
+  });
+  $('#readsBox', dlg).addEventListener('change', e => {
+    const i = e.target.dataset.ri; if (i === undefined) return;
+    const r = d.reads[+i]; r[e.target.dataset.k] = e.target.value; delete r.approx; drawReads();
+  });
+  sync(); drawQuotes(); drawReads();
   // A date picker opens on the date already in the box, or on today when it's empty. So when
   // you tap an empty Finished box after entering a start date, put the start date in first:
   // the calendar then opens on the month you started. Left untouched, it's taken out again.
@@ -295,7 +339,7 @@ function openBook(id, logging = false, onDone) {
     if (d.noDates) { d.started = ''; d.finished = ''; }
     $('#fStarted', dlg).value = d.started; $('#fFinished', dlg).value = d.finished; $('#fProgress', dlg).value = d.progress || '';
     $('#rateBox', dlg).innerHTML = rateHTML(d.rating); $('#fReview', dlg).value = d.review;
-    sync();
+    sync(); drawReads();
   };
   const rb = $('#rateBox', dlg);
   rb.addEventListener('click', e => { const v = +e.target.dataset?.v; if (!v) return; d.rating = d.rating === v ? 0 : v; rb.innerHTML = rateHTML(d.rating); });
@@ -335,10 +379,6 @@ function openBook(id, logging = false, onDone) {
     const snap = store.snapshot(); dlg.close(); store.remove(id);
     toast(`Removed ${orig.title}`, () => store.restore(snap));
   };
-  $('#rereadBtn', dlg)?.addEventListener('click', () => {
-    const snap = store.snapshot(); applyMove(d, 'reading'); collect(); store.put(d); dlg.close();
-    toast(`Started a re-read of ${d.title}`, () => store.restore(snap));
-  });
   function collect() {
     d.format = $('#fFormat', dlg).value;
     if ($('#fOwned', dlg).checked) d.owned = true; else delete d.owned;
@@ -347,6 +387,10 @@ function openBook(id, logging = false, onDone) {
       d.started = $('#fStarted', dlg).value;
       if (d.shelf === 'finished' || d.shelf === 'dnf') d.finished = $('#fFinished', dlg).value;
     }
+    if (d.finished !== orig.finished || !d.finished) delete d.finishedApprox;
+    if (d.finished) delete d.dateUnknown;
+    // Oldest read first; undated reads first of all (they're usually the old ones).
+    d.reads = (d.reads || []).sort((a, b) => String(a.finished || a.started || '').localeCompare(String(b.finished || b.started || '')));
     d.progress = Math.max(0, parseInt($('#fProgress', dlg).value, 10) || 0);
     d.pages = Math.max(0, parseInt($('#fPages', dlg).value, 10) || 0);
     d.review = $('#fReview', dlg).value.trim();
@@ -427,6 +471,89 @@ function openQuickRate() {
     if (e.key === 'ArrowLeft' && i) { e.preventDefault(); i--; draw(); }
   };
   dlg.onclose = () => { clearTimeout(timer); if (rated) toast(`${rated} ${rated === 1 ? 'book' : 'books'} rated`); };
+  draw();
+  dlg.showModal();
+}
+
+// ---------- fill in dates ----------
+// Finished books with no finish date, one at a time: pick the year, then tap the month
+// (or "Year only"), and the next one appears. "Don't remember" stops it asking about that book.
+const needsDate = b => b.shelf === 'finished' && !b.finished && !b.noDates && !b.dateUnknown;
+let lastYear = 0;
+function openQuickDates() {
+  const dlg = $('#dateDlg');
+  const queue = sorted('finished').filter(needsDate).map(b => b.id);
+  if (!queue.length) { toast('Every finished book has a date.'); return; }
+  const thisYear = new Date().getFullYear();
+  const yearOpts = Array.from({ length: thisYear - 1949 }, (_, k) => thisYear - k);
+  let i = 0, done = 0, timer;
+  const head = n => `<div class="dlg-head"><h2>Fill in dates</h2>${n ? `<span class="note">${n}</span>` : ''}<button class="x" type="button" aria-label="Close">×</button></div>`;
+  const left = () => queue.filter(id => { const b = store.get(id); return b && needsDate(b); }).length;
+  const draw = () => {
+    clearTimeout(timer);
+    if (i >= queue.length) {
+      dlg.innerHTML = `${head('')}<div class="dlg-body qr"><p class="qr-done">${done ? `${done} ${done === 1 ? 'book' : 'books'} done.` : 'Nothing changed this time.'}</p>
+        <p class="note">${left() ? `${left()} still without a date. Open Fill in dates again any time.` : 'Every finished book now has a date, or is marked as not remembered.'}</p></div>
+        <div class="dlg-foot"><button class="btn primary" type="button" data-close>Done</button></div>`;
+      return;
+    }
+    const b = store.get(queue[i]);
+    if (!b) { i++; draw(); return; }
+    const y = b.finished ? +b.finished.slice(0, 4) : lastYear;
+    const mo = b.finished && b.finishedApprox !== 'year' ? +b.finished.slice(5, 7) : 0;
+    const extra = (b.reads || []).length;
+    dlg.innerHTML = `${head(`${i + 1} of ${queue.length}`)}
+      <div class="dlg-body qr qd"><div class="book"><div class="cover">${coverHTML(b, 1.1)}</div></div>
+        <h3>${esc(b.title)}</h3><p class="by">${esc(b.author)}</p>
+        <label class="qd-year"><span>Finished in</span><select id="qdYear"><option value="">Year…</option>${yearOpts.map(v => `<option value="${v}" ${v === y ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+        <div class="qd-months" id="qdMonths" role="group" aria-label="Month">${MONTHS.map((m, k) => `<button type="button" data-m="${k + 1}" aria-pressed="${mo === k + 1}" ${y ? '' : 'disabled'}>${m.slice(0, 3)}</button>`).join('')}</div>
+        <div class="qd-row"><button type="button" class="link" id="qdYearOnly" ${y ? '' : 'disabled'}>Year only, I don't know the month</button></div>
+        <div class="qd-times"><span>Times read</span><button type="button" class="btn small quiet" id="qdLess" aria-label="Fewer times" ${extra ? '' : 'disabled'}>−</button><b id="qdN">${extra + 1}</b><button type="button" class="btn small quiet" id="qdMore" aria-label="More times">+</button></div>
+        <p class="note qr-hint">Pick the year, then tap the month. Keys: arrows to move.</p></div>
+      <div class="dlg-foot"><div class="left"><button class="link" type="button" id="qdBack" ${i ? '' : 'disabled'}>Back</button></div>
+        <button class="btn quiet" type="button" id="qdUnknown">Don't remember</button><button class="btn quiet" type="button" id="qdSkip">Skip</button><button class="btn" type="button" data-close>Finish for now</button></div>`;
+    const yearSel = $('#qdYear', dlg);
+    const next = () => { timer = setTimeout(() => { i++; draw(); }, 380); };
+    const save = patch => {
+      const cur = store.get(b.id); if (!cur) return;
+      const was = needsDate(cur);
+      const nb = { ...cur, ...patch };
+      if (!patch.dateUnknown) delete nb.dateUnknown;
+      store.put(nb);
+      if (was && patch.finished) done++;
+    };
+    yearSel.onchange = () => {
+      lastYear = +yearSel.value || 0;
+      $$('#qdMonths button, #qdYearOnly', dlg).forEach(x => { x.disabled = !lastYear; });
+    };
+    $('#qdMonths', dlg).onclick = e => {
+      const m = +e.target.dataset?.m; const yy = +yearSel.value; if (!m || !yy) return;
+      $$('#qdMonths button', dlg).forEach(x => x.setAttribute('aria-pressed', x === e.target));
+      save({ finished: `${yy}-${String(m).padStart(2, '0')}-01`, finishedApprox: 'month' }); next();
+    };
+    $('#qdYearOnly', dlg).onclick = () => { const yy = +yearSel.value; if (!yy) return; save({ finished: `${yy}-01-01`, finishedApprox: 'year' }); next(); };
+    $('#qdUnknown', dlg).onclick = () => { save({ dateUnknown: true }); i++; draw(); };
+    const setTimes = k => {
+      const cur = store.get(b.id); if (!cur) return;
+      let rs = [...(cur.reads || [])];
+      if (k > 0) rs.unshift({ started: '', finished: '' });
+      else { const u = rs.findIndex(r => !r.started && !r.finished); if (u < 0) return; rs.splice(u, 1); }
+      store.put({ ...cur, reads: rs });
+      $('#qdN', dlg).textContent = rs.length + 1;
+      $('#qdLess', dlg).disabled = !rs.some(r => !r.started && !r.finished);
+    };
+    $('#qdMore', dlg).onclick = () => setTimes(1);
+    $('#qdLess', dlg).onclick = () => setTimes(-1);
+    $('#qdSkip', dlg).onclick = () => { i++; draw(); };
+    $('#qdBack', dlg).onclick = () => { if (i) { i--; draw(); } };
+  };
+  dlg.onclick = e => { if (e.target.closest('[data-close], .x')) dlg.close(); };
+  dlg.onkeydown = e => {
+    if (i >= queue.length || e.target.tagName === 'SELECT') return;
+    if (e.key === 'ArrowRight') { e.preventDefault(); i++; draw(); }
+    if (e.key === 'ArrowLeft' && i) { e.preventDefault(); i--; draw(); }
+  };
+  dlg.onclose = () => { clearTimeout(timer); if (done) toast(`${done} ${done === 1 ? 'date' : 'dates'} added`); };
   draw();
   dlg.showModal();
 }
@@ -812,20 +939,30 @@ function renderStats() {
   const books = store.all();
   const finAll = books.filter(b => b.shelf === 'finished');
   const fin = finAll.filter(b => b.finished);
-  const years = [...new Set([new Date().getFullYear(), ...fin.map(b => +b.finished.slice(0, 4))])].sort((a, b) => b - a);
+  // Every completed read counts once, in the year it was finished, so a reread adds to that year.
+  const allReads = books.flatMap(readsOf);
+  const dated = allReads.filter(r => r.finished);
+  const yearOf = r => +r.finished.slice(0, 4);
+  const years = [...new Set([new Date().getFullYear(), ...dated.map(yearOf)])].sort((a, b) => b - a);
   const y = ui.year;
   const inYear = b => y === 'all' || +String(b.finished).slice(0, 4) === y;
-  // All time also counts finished books with no finish date (common in imports).
-  const list = (y === 'all' ? finAll : fin.filter(inYear)).sort((a, b) => String(a.finished).localeCompare(String(b.finished)));
+  // All time also counts reads with no finish date (common in imports).
+  const reads = y === 'all' ? allReads : dated.filter(r => yearOf(r) === y);
+  const n = reads.length;
+  const rereads = reads.filter(r => r.i > 0).length;
+  // The books themselves (each once) for ratings, authors, the map and the cover wall.
+  const seen = new Set();
+  const list = reads.slice().sort((a, b) => String(a.finished).localeCompare(String(b.finished))).filter(r => !seen.has(r.b.id) && seen.add(r.b.id)).map(r => r.b);
   const dnf = books.filter(b => b.shelf === 'dnf' && inYear(b)).length;
-  const pages = list.reduce((s, b) => s + (b.pages || 0), 0);
+  const pages = reads.reduce((s, r) => s + (r.b.pages || 0), 0);
   const rated = list.filter(b => b.rating);
   const avg = rated.length ? (rated.reduce((s, b) => s + b.rating, 0) / rated.length) : 0;
   const goal = store.settings().goal || 0;
   const thisYear = y === new Date().getFullYear();
 
   const perMonth = Array(12).fill(0);
-  if (y !== 'all') list.forEach(b => { perMonth[+b.finished.slice(5, 7) - 1]++; });
+  const yearOnly = reads.filter(r => r.approx === 'year').length;
+  if (y !== 'all') reads.forEach(r => { if (r.approx !== 'year') perMonth[+r.finished.slice(5, 7) - 1]++; });
   const maxM = Math.max(1, ...perMonth);
   const buckets = [['5 stars', v => v === 5], ['4 to 4½', v => v >= 4 && v < 5], ['3 to 3½', v => v >= 3 && v < 4], ['2 to 2½', v => v >= 2 && v < 3], ['Under 2', v => v > 0 && v < 2]].map(([l, f]) => [l, rated.filter(b => f(b.rating)).length]);
   const maxB = Math.max(1, ...buckets.map(b => b[1]));
@@ -835,22 +972,24 @@ function renderStats() {
   const names = new Map(books.map(b => [b.author.toLowerCase(), b.author]));
   const hearts = store.settings().hearts.map(h => names.get(h) || h);
   const label = y === 'all' ? 'all time' : `in ${y}`;
+  const undatedN = finAll.filter(b => !b.finished && !b.noDates && !b.dateUnknown).length;
   const curMonth = new Date().getMonth();
 
   paint(el, `<div class="stats">
-    <div class="stats-top"><h2>${list.length ? `${list.length} ${list.length === 1 ? 'book' : 'books'} finished ${label}` : `No finished books ${label} yet`}</h2>
+    <div class="stats-top"><h2>${n ? `${n} ${n === 1 ? 'book' : 'books'} finished ${label}` : `No finished books ${label} yet`}</h2>
       <label><span class="sr">Year</span><select id="yearSel">${years.map(v => `<option value="${v}" ${v === y ? 'selected' : ''}>${v}</option>`).join('')}<option value="all" ${y === 'all' ? 'selected' : ''}>All time</option></select></label></div>
     <div class="figs">
-      <div class="fig-n"><b>${list.length}</b><span>Books finished</span></div>
+      <div class="fig-n"><b>${n}</b><span>Books finished${rereads ? `, ${rereads} ${rereads === 1 ? 'reread' : 'rereads'}` : ''}</span></div>
       <div class="fig-n"><b>${pages.toLocaleString()}</b><span>Pages read${list.some(b => !b.pages) ? ' (where known)' : ''}</span></div>
       <div class="fig-n"><b>${avg ? avg.toFixed(1) : '–'}</b><span>Average rating</span></div>
       <div class="fig-n"><b>${dnf}</b><span>Did not finish</span></div>
     </div>
-    ${y !== 'all' && finAll.length > fin.length ? `<p class="note">${finAll.length - fin.length} finished ${finAll.length - fin.length === 1 ? 'book has' : 'books have'} no finish date, so ${finAll.length - fin.length === 1 ? 'it is' : 'they are'} counted under All time only.</p>` : ''}
-    ${thisYear ? `<div class="goal"><div class="goal-line"><span>${goal ? `${list.length} of ${goal} towards this year's goal${list.length >= goal ? '. Goal met.' : curMonth === 11 ? `. ${goal - list.length} to go this month.` : `. About ${Math.ceil((goal - list.length) / (12 - curMonth))} a month to stay on pace.`}` : 'Set a goal for the year'}</span>
-      <label style="margin-left:auto">Yearly goal <input type="number" min="0" id="goalIn" value="${goal || ''}"></label></div><div class="goal-bar"><i style="width:${goal ? Math.min(100, list.length / goal * 100) : 0}%"></i></div></div>` : ''}
+    ${y !== 'all' && undatedN ? `<p class="note">${undatedN} finished ${undatedN === 1 ? 'book has' : 'books have'} no finish date, so ${undatedN === 1 ? 'it is' : 'they are'} counted under All time only. <button type="button" class="link" data-act="quickdates">Fill in dates</button></p>` : ''}
+    ${y !== 'all' && yearOnly ? `<p class="note">${yearOnly} ${yearOnly === 1 ? 'book has' : 'books have'} a year but no month, so ${yearOnly === 1 ? 'it is' : 'they are'} left off the monthly chart.</p>` : ''}
+    ${thisYear ? `<div class="goal"><div class="goal-line"><span>${goal ? `${n} of ${goal} towards this year's goal${n >= goal ? '. Goal met.' : curMonth === 11 ? `. ${goal - n} to go this month.` : `. About ${Math.ceil((goal - n) / (12 - curMonth))} a month to stay on pace.`}` : 'Set a goal for the year'}</span>
+      <label style="margin-left:auto">Yearly goal <input type="number" min="0" id="goalIn" value="${goal || ''}"></label></div><div class="goal-bar"><i style="width:${goal ? Math.min(100, n / goal * 100) : 0}%"></i></div></div>` : ''}
     <div class="charts">
-      ${y !== 'all' ? `<div class="chart"><h3>Books finished each month</h3><div class="months">${perMonth.map((c, i) => `<div class="m" title="${MONTHS[i]}: ${c} ${c === 1 ? 'book' : 'books'}">${c ? `<span class="v">${c}</span>` : ''}<div class="bar" style="height:${c / maxM * 82}%"></div></div>`).join('')}</div><div class="mlabels">${MONTHS.map(m => `<span>${m[0]}<span class="sr">${m.slice(1)}</span></span>`).join('')}</div></div>` : '<div class="chart"><h3>Books finished each year</h3><div class="dist">' + years.slice().reverse().map(yr => { const c = fin.filter(b => +b.finished.slice(0, 4) === yr).length; return `<div class="r"><span>${yr}</span><div class="track"><i style="width:${c / Math.max(1, ...years.map(z => fin.filter(b => +b.finished.slice(0, 4) === z).length)) * 100}%"></i></div><span class="n">${c}</span></div>`; }).join('') + '</div></div>'}
+      ${y !== 'all' ? `<div class="chart"><h3>Books finished each month</h3><div class="months">${perMonth.map((c, i) => `<div class="m" title="${MONTHS[i]}: ${c} ${c === 1 ? 'book' : 'books'}">${c ? `<span class="v">${c}</span>` : ''}<div class="bar" style="height:${c / maxM * 82}%"></div></div>`).join('')}</div><div class="mlabels">${MONTHS.map(m => `<span>${m[0]}<span class="sr">${m.slice(1)}</span></span>`).join('')}</div></div>` : '<div class="chart"><h3>Books finished each year</h3><div class="dist">' + years.slice().reverse().map(yr => { const c = dated.filter(r => yearOf(r) === yr).length; return `<div class="r"><span>${yr}</span><div class="track"><i style="width:${c / Math.max(1, ...years.map(z => dated.filter(r => yearOf(r) === z).length)) * 100}%"></i></div><span class="n">${c}</span></div>`; }).join('') + '</div></div>'}
       <div class="chart dist"><h3>How you rated them</h3>${buckets.map(([l, c]) => `<div class="r"><span>${l}</span><div class="track"><i style="width:${c / maxB * 100}%"></i></div><span class="n">${c}</span></div>`).join('')}${list.length - rated.length ? `<p class="note">${list.length - rated.length} unrated. <button type="button" class="link" data-act="quickrate">Rate them now</button></p>` : ''}</div>
     </div>
     ${mapSection(list, label)}
@@ -952,6 +1091,7 @@ function act(a) {
   if (a === 'import') openImport();
   if (a === 'add') openAdd();
   if (a === 'quickrate') openQuickRate();
+  if (a === 'quickdates') openQuickDates();
   if (a === 'owned') { ui.owned = !ui.owned; renderShelves(); }
   if (a === 'export') exportBackup();
   if (a === 'restore') pickFile('json');
